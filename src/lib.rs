@@ -17,7 +17,6 @@ pub use engine::wasm::{
     ImportPlanDiagnostics,
 };
 pub use exchange::{
-    FdBindingCapacityError, FdBindingTable, FileBoundary, FileReply, HibanaWasiGuest,
-    HibanaWasiGuestStorage, WasiBoundaryStep, WasiImport, WasiImportCompletion, WasiImportPending,
-    WasiImportRequest, WasiMemoryGrowPending,
+    ChoreoFsBindings, ChoreoFsFile, ChoreoFsFiles, HibanaWasiGuest, HibanaWasiGuestStorage,
+    WasiImport,
 };

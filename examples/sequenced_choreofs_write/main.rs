@@ -18,14 +18,11 @@ use hibana::{
 };
 use hibana_wasip1_runtime::{
     DEFAULT_GUEST_MEMORY_BYTES, GuestMemory,
-    exchange::{
-        HibanaWasiGuest, HibanaWasiGuestStorage, WasiBoundaryStep, WasiImport,
-        WasiImportCompletion, WasiImportRequest,
-    },
+    exchange::{ChoreoFsFiles, HibanaWasiGuestStorage, WasiImport},
     protocol,
 };
 
-use crate::shell_env::{ShellEnv, initial_bindings};
+use crate::shell_env::ShellEnv;
 use crate::wasi_shell_demo_lib::{
     error::{DemoError, DemoResult},
     transport::InProcessTransport,
@@ -59,9 +56,12 @@ fn run() -> DemoResult<i32> {
     let program = sequenced_choreofs_write_choreography();
     let mut shell_env = ShellEnv::new();
     let status = run_guest_session(&module, &program, &mut shell_env)?;
-    if shell_env.led_green() {
-        println!("Output: led.green = on");
+    if !shell_env.led_green() {
+        return Err(DemoError::message(
+            "sequenced write did not change the real output",
+        ));
     }
+    println!("Output: led.green = on");
     Ok(status)
 }
 
@@ -214,134 +214,24 @@ fn sequenced_choreofs_write_choreography() -> impl hibana::runtime::program::Pro
 
 // Shell app role. The runtime resumes the guest and completes each pending
 // import through this role's endpoint.
-async fn run_shell_app_engine(
-    guest: &mut HibanaWasiGuest<'_>,
-    control: &mut Endpoint<'_, SHELL_APP_ROLE>,
+async fn run_shell_app_engine<'run>(
+    module: &[u8],
+    memory: &mut [u8],
+    control: &mut Endpoint<'run, SHELL_APP_ROLE>,
 ) -> DemoResult<i32> {
-    let mut io = control.recv::<Environment>().await?;
-    let mut run_id = 1u16;
-    loop {
-        match guest.resume_wasi_boundary(protocol::BudgetRun::new(run_id, 0, 100_000))? {
-            WasiBoundaryStep::ImportPending(pending) => match pending.request()? {
-                WasiImportRequest::FdWrite(request) => {
-                    io.send::<protocol::FdWriteReqMsg>(&request).await?;
-                    let completion = io.recv::<protocol::FdWriteRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::FdWrite(completion))?;
-                }
-                WasiImportRequest::FdWriteObject(request) => {
-                    io.send::<protocol::FdWriteObjectReqMsg>(&request).await?;
-                    let completion = io.recv::<protocol::FdWriteObjectRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::FdWriteObject(completion))?;
-                }
-                WasiImportRequest::FdRead(request) => {
-                    io.send::<protocol::FdReadReqMsg>(&request).await?;
-                    let completion = io.recv::<protocol::FdReadRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::FdRead(completion))?;
-                }
-                WasiImportRequest::FdReaddir(request) => {
-                    io.send::<protocol::FdReaddirReqMsg>(&request).await?;
-                    let completion = io.recv::<protocol::FdReaddirRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::FdReaddir(completion))?;
-                }
-                WasiImportRequest::PathOpen(request) => {
-                    io.send::<protocol::PathOpenReqMsg>(&request).await?;
-                    let completion = io.recv::<protocol::PathOpenRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::PathOpen(completion))?;
-                }
-                WasiImportRequest::FdPrestatGet(request) => {
-                    io.send::<protocol::FdPrestatGetReqMsg>(&request).await?;
-                    let completion = io.recv::<protocol::FdPrestatGetRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::FdPrestatGet(completion))?;
-                }
-                WasiImportRequest::FdPrestatDirName(request) => {
-                    io.send::<protocol::FdPrestatDirNameReqMsg>(&request)
-                        .await?;
-                    let completion = io.recv::<protocol::FdPrestatDirNameRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::FdPrestatDirName(completion))?;
-                }
-                WasiImportRequest::FdFilestatGet(request) => {
-                    io.send::<protocol::FdFilestatGetReqMsg>(&request).await?;
-                    let completion = io.recv::<protocol::FdFilestatGetRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::FdFilestatGet(completion))?;
-                }
-                WasiImportRequest::ArgsSizesGet(request) => {
-                    io.send::<protocol::ArgsSizesGetReqMsg>(&request).await?;
-                    let completion = io.recv::<protocol::ArgsSizesGetRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::ArgsSizesGet(completion))?;
-                }
-                WasiImportRequest::ArgsGet(request) => {
-                    io.send::<protocol::ArgsGetReqMsg>(&request).await?;
-                    let completion = io.recv::<protocol::ArgsGetRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::ArgsGet(completion))?;
-                }
-                WasiImportRequest::EnvironSizesGet(request) => {
-                    io.send::<protocol::EnvironSizesGetReqMsg>(&request).await?;
-                    let completion = io.recv::<protocol::EnvironSizesGetRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::EnvironSizesGet(completion))?;
-                }
-                WasiImportRequest::EnvironGet(request) => {
-                    io.send::<protocol::EnvironGetReqMsg>(&request).await?;
-                    let completion = io.recv::<protocol::EnvironGetRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::EnvironGet(completion))?;
-                }
-                WasiImportRequest::FdFdstatGet(request) => {
-                    io.send::<protocol::FdFdstatGetReqMsg>(&request).await?;
-                    let completion = io.recv::<protocol::FdFdstatGetRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::FdFdstatGet(completion))?;
-                }
-                WasiImportRequest::PathFilestatGet(request) => {
-                    io.send::<protocol::PathFilestatGetReqMsg>(&request).await?;
-                    let completion = io.recv::<protocol::PathFilestatGetRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::PathFilestatGet(completion))?;
-                }
-                WasiImportRequest::FdClose(request) => {
-                    io.send::<protocol::FdCloseReqMsg>(&request).await?;
-                    let completion = io.recv::<protocol::FdCloseRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::FdClose(completion))?;
-                }
-                WasiImportRequest::ClockResGet(request) => {
-                    io.send::<protocol::ClockResGetReqMsg>(&request).await?;
-                    let completion = io.recv::<protocol::ClockResGetRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::ClockResGet(completion))?;
-                }
-                WasiImportRequest::ClockTimeGet(request) => {
-                    io.send::<protocol::ClockTimeGetReqMsg>(&request).await?;
-                    let completion = io.recv::<protocol::ClockTimeGetRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::ClockTimeGet(completion))?;
-                }
-                WasiImportRequest::PollOneoff(request) => {
-                    io.send::<protocol::PollOneoffReqMsg>(&request).await?;
-                    let completion = io.recv::<protocol::PollOneoffRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::PollOneoff(completion))?;
-                }
-                WasiImportRequest::RandomGet(request) => {
-                    io.send::<protocol::RandomGetReqMsg>(&request).await?;
-                    let completion = io.recv::<protocol::RandomGetRetMsg>().await?;
-                    pending.complete(WasiImportCompletion::RandomGet(completion))?;
-                }
-            },
-            WasiBoundaryStep::MemoryGrowPending(pending) => {
-                let request = pending.request();
-                io.send::<protocol::MemoryGrowReqMsg>(&request).await?;
-                let decision = io.recv::<protocol::MemoryGrowRetMsg>().await?;
-                pending.complete(decision)?;
-            }
-            WasiBoundaryStep::BudgetExpired(_) => {
-                run_id = run_id.wrapping_add(1);
-                hibana_runtime::yield_now().await;
-            }
-            WasiBoundaryStep::Exit(exit) => {
-                let status = exit.status() as i32;
-                if status == 0 {
-                    io.send::<GuestExited>(&status).await?;
-                } else {
-                    io.send::<GuestFailed>(&status).await?;
-                }
-                control.send::<ReturnEnvironment>(io).await?;
-                return Ok(status);
-            }
-        }
+    let io = control.recv::<Environment>().await?;
+    let mut storage = HibanaWasiGuestStorage::uninit();
+    let guest = storage.init(module, GuestMemory::new(memory), ChoreoFsFiles::new(io))?;
+    let (exit, files) = guest.run().await?;
+    let (mut io, ()) = files.into_parts();
+    let status = exit.status() as i32;
+    if status == 0 {
+        io.send::<GuestExited>(&status).await?;
+    } else {
+        io.send::<GuestFailed>(&status).await?;
     }
+    control.send::<ReturnEnvironment>(io).await?;
+    Ok(status)
 }
 
 // Shell environment role. `offer()` appears only at route boundaries; once an
@@ -560,18 +450,11 @@ where
     let io = rv.enter(sid, &io_program)?;
 
     let mut guest_memory = [0u8; DEFAULT_GUEST_MEMORY_BYTES];
-    let mut guest_storage = HibanaWasiGuestStorage::uninit();
-    let guest = guest_storage.init(
-        module,
-        GuestMemory::new(&mut guest_memory),
-        initial_bindings(),
-    )?;
-
     let status = async {
         async {
             run_shell_env(&mut shell_env_endpoint, io, shell_env).await?;
         };
-        run_shell_app_engine(guest, &mut shell_app_endpoint).await
+        run_shell_app_engine(module, &mut guest_memory, &mut shell_app_endpoint).await
     }
     .await?;
     if !transport.is_drained() {

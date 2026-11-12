@@ -5,17 +5,36 @@ use crate::protocol::{
     PathOpened,
 };
 
-/// Decode the filesystem request carried by a received protocol payload.
+/// Decode one of this runtime's validated WASI request payloads.
 ///
-/// Custom message types can implement this when they carry a WASI request
-/// together with application data. ChoreoFS consumes the received payload;
-/// constructing or decoding request data alone cannot invoke an operation.
-pub trait ChoreoFsRequest: WirePayload {
-    /// The operation-specific WASI request, such as [`protocol::FdCloseReq`].
+/// This trait is sealed: an application cannot reinterpret an unrelated
+/// received payload as a filesystem operation. Business arguments belong in
+/// the file's bytes, and its actual WASI request uses the standard protocol.
+///
+/// ```compile_fail,E0277
+/// use hibana::runtime::wire::{CodecError, Payload, ReceivedPayload, WirePayload};
+/// use hibana_wasip1_runtime::{choreofs::ChoreoFsRequest, protocol};
+/// struct Substitute;
+/// impl WirePayload for Substitute {
+///     const SCHEMA_ID: u32 = 42;
+///     type Decoded<'a> = Self;
+///     fn validate_payload(_: Payload) -> Result<(), CodecError> { Ok(()) }
+///     fn decode_validated_payload(_: ReceivedPayload<Self>) -> Self { Self }
+/// }
+/// impl ChoreoFsRequest for Substitute {
+///     type Request = protocol::FdCloseReq;
+///     fn request(_: &ReceivedPayload<Self>) -> Self::Request {
+///         protocol::FdCloseReq(protocol::FdRequest::new(4))
+///     }
+/// }
+/// ```
+pub trait ChoreoFsRequest: WirePayload + request::Sealed {
     type Request;
-
-    /// Extract the request from bytes already validated by this payload's codec.
     fn request(input: &ReceivedPayload<'_, Self>) -> Self::Request;
+}
+
+pub(crate) mod request {
+    pub trait Sealed {}
 }
 
 const ERRNO_SUCCESS: u16 = 0;
@@ -174,6 +193,10 @@ impl<'a> ChoreoFsObject<'a> {
                 kind: ChoreoFsObjectMaterialKind::ReadWrite(bytes),
             },
         }
+    }
+
+    pub(crate) const fn initial_binding(&self) -> FdBinding {
+        self.material.binding()
     }
 
     pub const fn path(&self) -> &'a [u8] {

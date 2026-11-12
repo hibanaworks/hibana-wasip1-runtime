@@ -21,42 +21,23 @@ use crate::{
 use hibana::runtime::wire::CodecError;
 
 mod files;
-pub use files::{FileBoundary, FileReply};
+pub use files::{
+    ChoreoFsBindings, ChoreoFsFile, ChoreoFsFiles, HibanaWasiGuest, HibanaWasiGuestStorage,
+};
 
 const FD_READ_RIGHT: u64 = 1 << 1;
 const FD_WRITE_RIGHT: u64 = 1 << 6;
 const FD_READDIR_RIGHT: u64 = 1 << 14;
 const MAX_ARG_REFS: usize = WASIP1_IO_CHUNK_CAPACITY;
 const MAX_ENV_REFS: usize = WASIP1_IO_CHUNK_CAPACITY / 3;
-pub const FD_BINDING_CAPACITY: usize = 16;
+pub(crate) const FD_BINDING_CAPACITY: usize = u8::MAX as usize + 1;
 const UNSUPPORTED_WASIP1_INLINE_REPLY_TOO_LARGE: u16 = 0x5101;
 const UNSUPPORTED_WASIP1_PATH_REPLY_TOO_LARGE: u16 = 0x5102;
 const UNSUPPORTED_WASIP1_CLOCK_ID_TOO_LARGE: u16 = 0x5103;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FdBindingEntry {
-    fd: u8,
-    binding: FdBinding,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FdBindingTable {
-    entries: [Option<FdBindingEntry>; FD_BINDING_CAPACITY],
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FdBindingCapacityError {
-    fd: u8,
-}
-
-impl FdBindingCapacityError {
-    const fn new(fd: u8) -> Self {
-        Self { fd }
-    }
-
-    pub const fn fd(self) -> u8 {
-        self.fd
-    }
+pub(crate) struct FdBindingTable {
+    entries: [Option<FdBinding>; FD_BINDING_CAPACITY],
 }
 
 impl FdBindingTable {
@@ -65,40 +46,14 @@ impl FdBindingTable {
             entries: [None; FD_BINDING_CAPACITY],
         }
     }
-
-    pub fn bind_fd(&mut self, fd: u8, binding: FdBinding) -> Result<(), FdBindingCapacityError> {
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .flatten()
-            .find(|entry| entry.fd == fd)
-        {
-            entry.binding = binding;
-            return Ok(());
-        }
-        if let Some(slot) = self.entries.iter_mut().find(|entry| entry.is_none()) {
-            *slot = Some(FdBindingEntry { fd, binding });
-            return Ok(());
-        }
-        Err(FdBindingCapacityError::new(fd))
+    pub fn bind_fd(&mut self, fd: u8, binding: FdBinding) {
+        self.entries[fd as usize] = Some(binding);
     }
-
     pub fn remove_fd(&mut self, fd: u8) {
-        if let Some(slot) = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.is_some_and(|entry| entry.fd == fd))
-        {
-            *slot = None;
-        }
+        self.entries[fd as usize] = None;
     }
-
     pub fn binding(&self, fd: u8) -> Option<FdBinding> {
-        self.entries
-            .iter()
-            .flatten()
-            .find(|entry| entry.fd == fd)
-            .map(|entry| entry.binding)
+        self.entries[fd as usize]
     }
 
     pub fn bound_write_row(&self, fd: u8) -> Option<FdWriteRow> {
@@ -119,7 +74,6 @@ pub enum ExchangeError {
     Endpoint(hibana::EndpointError),
     Codec(CodecError),
     Wasm(WasmError),
-    FdBindingCapacity(FdBindingCapacityError),
     UnboundFd(u8),
     CompletionMismatch {
         pending: WasiImport,
@@ -131,6 +85,12 @@ pub enum ExchangeError {
         actual_fd: u8,
     },
     GuestStorageConsumed,
+    GuestFilesConsumed,
+    DuplicateFileBinding {
+        fd: u8,
+    },
+    InvalidFilePath,
+    ReservedFileDescriptor(u8),
 }
 
 impl From<hibana::EndpointError> for ExchangeError {
@@ -151,18 +111,12 @@ impl From<WasmError> for ExchangeError {
     }
 }
 
-impl From<FdBindingCapacityError> for ExchangeError {
-    fn from(error: FdBindingCapacityError) -> Self {
-        Self::FdBindingCapacity(error)
-    }
-}
-
-pub struct HibanaWasiGuest<'a> {
+pub(crate) struct WasiMachine<'a> {
     guest: Guest<'a>,
     bindings: FdBindingTable,
 }
 
-const _: () = assert!(!core::mem::needs_drop::<HibanaWasiGuest<'static>>());
+const _: () = assert!(!core::mem::needs_drop::<WasiMachine<'static>>());
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GuestStorageState {
@@ -171,59 +125,11 @@ enum GuestStorageState {
     Initialized,
 }
 
-pub struct HibanaWasiGuestStorage<'a> {
-    slot: MaybeUninit<HibanaWasiGuest<'a>>,
-    state: GuestStorageState,
-}
-
-impl<'a> HibanaWasiGuestStorage<'a> {
-    pub const fn uninit() -> Self {
-        Self {
-            slot: MaybeUninit::uninit(),
-            state: GuestStorageState::Vacant,
-        }
-    }
-
-    pub fn init(
-        &mut self,
-        module: &'a [u8],
-        memory: GuestMemory<'a>,
-        bindings: FdBindingTable,
-    ) -> Result<&mut HibanaWasiGuest<'a>, ExchangeError> {
-        if self.state != GuestStorageState::Vacant {
-            return Err(ExchangeError::GuestStorageConsumed);
-        }
-        self.state = GuestStorageState::Failed;
-        // SAFETY: `slot` is aligned writable storage, remains exclusively
-        // borrowed through `self`, and this one-shot storage is never read,
-        // dropped as initialized, or retried unless initialization succeeds.
-        unsafe {
-            HibanaWasiGuest::init_in_place(self.slot.as_mut_ptr(), module, memory, bindings)?;
-        }
-        self.state = GuestStorageState::Initialized;
-        // SAFETY: the successful initializer wrote every field and the state
-        // transition above records that fact before the reference is exposed.
-        Ok(unsafe { &mut *self.slot.as_mut_ptr() })
-    }
-}
-
-impl Drop for HibanaWasiGuestStorage<'_> {
-    fn drop(&mut self) {
-        if self.state == GuestStorageState::Initialized {
-            // SAFETY: `Initialized` is set only after complete initialization
-            // and the storage cannot be initialized a second time.
-            unsafe {
-                self.slot.assume_init_drop();
-            }
-        }
-    }
-}
-
-impl<'a> HibanaWasiGuest<'a> {
+impl<'a> WasiMachine<'a> {
     /// # Safety
     ///
     /// `dst` must be valid for writes, properly aligned for
-    /// `HibanaWasiGuest<'a>`, and must not be read until this function returns
+    /// `WasiMachine<'a>`, and must not be read until this function returns
     /// `Ok(())`.
     unsafe fn init_in_place(
         dst: *mut Self,
@@ -268,30 +174,17 @@ impl<'a> HibanaWasiGuest<'a> {
     }
 }
 
-pub enum WasiBoundaryStep<'guest, 'module> {
+pub(crate) enum WasiBoundaryStep<'guest, 'module> {
     ImportPending(WasiImportPending<'guest, 'module>),
     MemoryGrowPending(WasiMemoryGrowPending<'guest, 'module>),
     BudgetExpired(BudgetExpired),
     Exit(Exit),
 }
 
-/// An affine import boundary retaining exclusive ownership of its original guest.
-/// Requests borrow this token; completion consumes it before execution can resume.
-///
-/// ```compile_fail,E0499
-/// use hibana_wasip1_runtime::{HibanaWasiGuest, WasiBoundaryStep, WasiImportCompletion};
-/// use hibana_wasip1_runtime::{exchange::ExchangeError, protocol::BudgetRun};
-/// fn resume_while_pending(guest: &mut HibanaWasiGuest<'_>, budget: BudgetRun,
-///     completion: WasiImportCompletion<'_>) -> Result<(), ExchangeError> {
-///     if let WasiBoundaryStep::ImportPending(pending) = guest.resume_wasi_boundary(budget)? {
-///         guest.resume_wasi_boundary(budget)?;
-///         pending.complete(completion)?;
-///     }
-///     Ok(())
-/// }
-/// ```
-pub struct WasiImportPending<'guest, 'module> {
-    guest: &'guest mut HibanaWasiGuest<'module>,
+/// One interpreter call, inaccessible outside the bound filesystem driver.
+/// Completion consumes this call and its original guest borrow together.
+pub(crate) struct WasiImportPending<'guest, 'module> {
+    guest: &'guest mut WasiMachine<'module>,
     call: Call,
 }
 
@@ -303,15 +196,15 @@ impl<'guest, 'module> WasiImportPending<'guest, 'module> {
     pub fn complete(
         self,
         completion: WasiImportCompletion<'_>,
-    ) -> Result<&'guest mut HibanaWasiGuest<'module>, ExchangeError> {
+    ) -> Result<&'guest mut WasiMachine<'module>, ExchangeError> {
         let guest = self.guest;
         complete_call(self.call, &mut guest.guest, completion, &mut guest.bindings)?;
         Ok(guest)
     }
 }
 
-pub struct WasiMemoryGrowPending<'guest, 'module> {
-    guest: &'guest mut HibanaWasiGuest<'module>,
+pub(crate) struct WasiMemoryGrowPending<'guest, 'module> {
+    guest: &'guest mut WasiMachine<'module>,
     pending: MemoryGrowPending,
 }
 
@@ -327,7 +220,7 @@ impl<'guest, 'module> WasiMemoryGrowPending<'guest, 'module> {
     pub fn complete(
         self,
         decision: protocol::MemoryGrowRet,
-    ) -> Result<&'guest mut HibanaWasiGuest<'module>, ExchangeError> {
+    ) -> Result<&'guest mut WasiMachine<'module>, ExchangeError> {
         let guest = self.guest;
         self.pending
             .complete(&mut guest.guest, decision.0.granted())?;
@@ -386,7 +279,7 @@ impl WasiImport {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WasiImportRequest<'a> {
+pub(crate) enum WasiImportRequest<'a> {
     FdWrite(protocol::FdWriteReq),
     FdWriteObject(protocol::FdWriteObjectReq),
     FdRead(protocol::FdReadReq),
@@ -408,34 +301,8 @@ pub enum WasiImportRequest<'a> {
     RandomGet(protocol::RandomGetReq),
 }
 
-impl WasiImportRequest<'_> {
-    pub const fn import(self) -> WasiImport {
-        match self {
-            Self::FdWrite(_) => WasiImport::FdWrite,
-            Self::FdWriteObject(_) => WasiImport::FdWriteObject,
-            Self::FdRead(_) => WasiImport::FdRead,
-            Self::FdReaddir(_) => WasiImport::FdReaddir,
-            Self::PathOpen(_) => WasiImport::PathOpen,
-            Self::FdPrestatGet(_) => WasiImport::FdPrestatGet,
-            Self::FdPrestatDirName(_) => WasiImport::FdPrestatDirName,
-            Self::FdFilestatGet(_) => WasiImport::FdFilestatGet,
-            Self::ArgsSizesGet(_) => WasiImport::ArgsSizesGet,
-            Self::ArgsGet(_) => WasiImport::ArgsGet,
-            Self::EnvironSizesGet(_) => WasiImport::EnvironSizesGet,
-            Self::EnvironGet(_) => WasiImport::EnvironGet,
-            Self::FdFdstatGet(_) => WasiImport::FdFdstatGet,
-            Self::PathFilestatGet(_) => WasiImport::PathFilestatGet,
-            Self::FdClose(_) => WasiImport::FdClose,
-            Self::ClockResGet(_) => WasiImport::ClockResGet,
-            Self::ClockTimeGet(_) => WasiImport::ClockTimeGet,
-            Self::PollOneoff(_) => WasiImport::PollOneoff,
-            Self::RandomGet(_) => WasiImport::RandomGet,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WasiImportCompletion<'a> {
+pub(crate) enum WasiImportCompletion<'a> {
     FdWrite(protocol::FdWriteDoneRet),
     FdWriteObject(protocol::FdWriteDoneRet),
     FdRead(protocol::FdReadDoneRet),
@@ -544,9 +411,10 @@ fn complete_call(
             call.complete(guest, done.0.as_bytes(), done.0.errno() as u32)?;
         }
         (Call::PathOpen(call), WasiImportCompletion::PathOpen(opened)) => {
-            let prepared_bindings = prepare_path_open_bindings(*bindings, opened.0)?;
             call.complete(guest, opened.0.fd() as u32, opened.0.errno() as u32)?;
-            *bindings = prepared_bindings;
+            if opened.0.errno() == 0 && !opened.0.binding().is_empty() {
+                bindings.bind_fd(opened.0.fd(), opened.0.binding());
+            }
         }
         (Call::FdPrestatGet(call), WasiImportCompletion::FdPrestatGet(prestat)) => {
             expect_fd(WasiImport::FdPrestatGet, call.fd(), prestat.0.fd())?;
@@ -585,10 +453,11 @@ fn complete_call(
         }
         (Call::FdClose(call), WasiImportCompletion::FdClose(closed)) => {
             expect_fd(WasiImport::FdClose, call.fd(), closed.0.fd())?;
-            let prepared_bindings =
-                prepare_fd_close_bindings(*bindings, call.fd(), closed.0.errno());
+            let fd = call.fd();
             call.complete(guest, closed.0.errno() as u32)?;
-            *bindings = prepared_bindings;
+            if closed.0.errno() == 0 {
+                bindings.remove_fd(fd);
+            }
         }
         (Call::ClockResGet(call), WasiImportCompletion::ClockResGet(resolution)) => {
             call.complete(guest, resolution.0.nanos(), 0)?;
@@ -724,23 +593,6 @@ fn expect_fd(import: WasiImport, expected_fd: u8, actual_fd: u8) -> Result<(), E
             actual_fd,
         })
     }
-}
-
-fn prepare_path_open_bindings(
-    mut bindings: FdBindingTable,
-    opened: protocol::PathOpened,
-) -> Result<FdBindingTable, FdBindingCapacityError> {
-    if opened.errno() == 0 && !opened.binding().is_empty() {
-        bindings.bind_fd(opened.fd(), opened.binding())?;
-    }
-    Ok(bindings)
-}
-
-fn prepare_fd_close_bindings(mut bindings: FdBindingTable, fd: u8, errno: u16) -> FdBindingTable {
-    if errno == 0 {
-        bindings.remove_fd(fd);
-    }
-    bindings
 }
 
 fn inline_io_request_len(value: usize) -> u8 {

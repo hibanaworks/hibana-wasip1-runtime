@@ -38,6 +38,13 @@ impl TransportQueue {
             state: Cell::new(Queues::default()),
         }
     }
+
+    pub(super) fn is_drained(&self) -> bool {
+        let state = self.state.take();
+        let drained = state.frames.is_empty();
+        self.state.set(state);
+        drained
+    }
 }
 impl Transport for &TransportQueue {
     type Tx<'a>

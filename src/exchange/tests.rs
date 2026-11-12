@@ -1,17 +1,15 @@
 use super::{
-    Call, ExchangeError, FD_BINDING_CAPACITY, FdBindingCapacityError, FdBindingTable,
-    HibanaWasiGuestStorage, MAX_ARG_REFS, MAX_ENV_REFS, UNSUPPORTED_WASIP1_CLOCK_ID_TOO_LARGE,
-    UNSUPPORTED_WASIP1_INLINE_REPLY_TOO_LARGE, UNSUPPORTED_WASIP1_PATH_REPLY_TOO_LARGE,
-    WASIP1_IO_CHUNK_CAPACITY, WasiBoundaryStep, WasiImportPending, WasiImportRequest, clock_id_u8,
-    exact_io_reply_len, exact_path_reply_len, inline_io_request_len, prepare_fd_close_bindings,
-    prepare_path_open_bindings, split_args, split_environ, wasm_fd_stat,
+    Call, ExchangeError, FD_BINDING_CAPACITY, FdBindingTable, MAX_ARG_REFS, MAX_ENV_REFS,
+    UNSUPPORTED_WASIP1_CLOCK_ID_TOO_LARGE, UNSUPPORTED_WASIP1_INLINE_REPLY_TOO_LARGE,
+    UNSUPPORTED_WASIP1_PATH_REPLY_TOO_LARGE, WASIP1_IO_CHUNK_CAPACITY, WasiBoundaryStep,
+    WasiImportPending, WasiImportRequest, clock_id_u8, exact_io_reply_len, exact_path_reply_len,
+    inline_io_request_len, split_args, split_environ, wasm_fd_stat,
 };
 use crate::{
-    DEFAULT_GUEST_MEMORY_BYTES, GuestMemory, WasmError,
-    protocol::{FdBinding, FdReadRow, FdWriteRow, PathOpened},
+    WasmError,
+    protocol::{FdBinding, FdReadRow, FdWriteRow},
 };
 use core::mem::size_of;
-use std::boxed::Box;
 
 #[test]
 fn directory_child_rights_and_file_base_rights_are_distinct() {
@@ -76,73 +74,21 @@ fn binding_table_and_pending_token_stay_small() {
 }
 
 #[test]
-fn fd_binding_capacity_counts_live_entries_not_fd_numbers() {
+fn every_u8_fd_has_one_direct_metadata_slot() {
     let mut bindings = FdBindingTable::empty();
     let read = FdBinding::read(FdReadRow::Base);
     let write = FdBinding::write(FdWriteRow::Base);
-
-    bindings.bind_fd(u8::MAX, read).expect("high fd");
-    assert_eq!(bindings.binding(u8::MAX), Some(read));
-    bindings.bind_fd(u8::MAX, write).expect("replace high fd");
+    for fd in 0..=u8::MAX {
+        bindings.bind_fd(fd, read);
+    }
+    for fd in 0..=u8::MAX {
+        assert_eq!(bindings.binding(fd), Some(read));
+    }
+    bindings.bind_fd(u8::MAX, write);
     assert_eq!(bindings.binding(u8::MAX), Some(write));
+    assert_eq!(bindings.binding(0), Some(read));
     bindings.remove_fd(u8::MAX);
     assert_eq!(bindings.binding(u8::MAX), None);
-
-    for fd in 0..FD_BINDING_CAPACITY as u8 {
-        bindings.bind_fd(fd, read).expect("binding slot");
-    }
-    assert_eq!(
-        bindings.bind_fd(200, read),
-        Err(FdBindingCapacityError::new(200))
-    );
-    bindings.remove_fd(7);
-    bindings.bind_fd(200, read).expect("reused binding slot");
-    assert_eq!(bindings.binding(200), Some(read));
-}
-
-#[test]
-fn fd_binding_transitions_are_prepared_before_publication() {
-    let read = FdBinding::read(FdReadRow::Base);
-    let mut bindings = FdBindingTable::empty();
-    for fd in 0..FD_BINDING_CAPACITY as u8 {
-        bindings.bind_fd(fd, read).expect("binding slot");
-    }
-
-    assert_eq!(
-        prepare_path_open_bindings(bindings, PathOpened::new_with_binding(200, 0, read)),
-        Err(FdBindingCapacityError::new(200))
-    );
-    assert_eq!(bindings.binding(0), Some(read));
-
-    let prepared = prepare_fd_close_bindings(bindings, 0, 0);
-    assert_eq!(bindings.binding(0), Some(read));
-    assert_eq!(prepared.binding(0), None);
-    assert_eq!(prepare_fd_close_bindings(bindings, 0, 8), bindings);
-}
-
-#[test]
-fn failed_in_place_initialization_consumes_storage() {
-    let mut first_memory = Box::new([0u8; DEFAULT_GUEST_MEMORY_BYTES]);
-    let mut second_memory = Box::new([0u8; DEFAULT_GUEST_MEMORY_BYTES]);
-    let mut storage = Box::new(HibanaWasiGuestStorage::uninit());
-    assert!(matches!(
-        storage.init(
-            &[],
-            GuestMemory::new(&mut first_memory[..]),
-            FdBindingTable::empty()
-        ),
-        Err(ExchangeError::Wasm(_))
-    ));
-
-    assert!(matches!(
-        storage.init(
-            &[],
-            GuestMemory::new(&mut second_memory[..]),
-            FdBindingTable::empty()
-        ),
-        Err(ExchangeError::GuestStorageConsumed)
-    ));
-    drop(storage);
 }
 
 #[test]

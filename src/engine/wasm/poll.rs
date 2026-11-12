@@ -6,7 +6,7 @@ pub(super) fn request<'a>(
     call: PollOneoffCall,
 ) -> Result<PollOneoff<'a>, WasmError> {
     let count = call.nsubscriptions as usize;
-    if count == 0 || count > crate::exchange::FD_BINDING_CAPACITY {
+    if count == 0 || count > crate::protocol::WASIP1_POLL_SUBSCRIPTION_CAPACITY {
         return Err(unsupported!(
             "poll subscription count exceeds the fd domain"
         ));

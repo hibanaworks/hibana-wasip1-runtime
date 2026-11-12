@@ -12,7 +12,6 @@ use hibana_wasip1_runtime::{
         ChoreoFs, ChoreoFsObject, ChoreoFsObjectSet, ChoreoFsRequest, ChoreoFsWrite, FdSpec,
         ObjectId,
     },
-    exchange::FdBindingTable,
     protocol::{
         self, FdBinding, FdClosed, FdPrestat, FdPrestatDirNameDone, FdReadDone, FdReadRow,
         FdReaddirDone, FdReaddirRow, FdRequest, FdStat, FdWriteDone, FdWriteRow, FileStat,
@@ -348,23 +347,6 @@ impl ShellEnv {
             _ => {}
         }
     }
-}
-
-pub fn initial_bindings() -> FdBindingTable {
-    let mut bindings = FdBindingTable::empty();
-    bindings
-        .bind_fd(0, FdBinding::read(FdReadRow::Base))
-        .expect("stdin fd fits binding table");
-    bindings
-        .bind_fd(1, FdBinding::write(FdWriteRow::Base))
-        .expect("stdout fd fits binding table");
-    bindings
-        .bind_fd(2, FdBinding::write(FdWriteRow::Base))
-        .expect("stderr fd fits binding table");
-    bindings
-        .bind_fd(ROOT_FD, FdBinding::readdir(FdReaddirRow::Base))
-        .expect("root fd fits binding table");
-    bindings
 }
 
 fn choreofs() -> ChoreoFs<'static> {

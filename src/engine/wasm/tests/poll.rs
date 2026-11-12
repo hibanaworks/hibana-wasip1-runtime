@@ -243,8 +243,8 @@ fn export_actual_poll_decisions() {
     std::fs::write(output, lean).expect("write Lean export");
     std::println!("Exported {index} actual VM admission decisions; accepted writes and rejected memory preservation checked");
     std::println!("Native bytes: request={} completion={} pending={} boundary={}",
-        core::mem::size_of::<crate::WasiImportRequest>(), core::mem::size_of::<crate::WasiImportCompletion>(),
-        core::mem::size_of::<crate::WasiImportPending>(), core::mem::size_of::<crate::WasiBoundaryStep>());
+        core::mem::size_of::<crate::exchange::WasiImportRequest>(), core::mem::size_of::<crate::exchange::WasiImportCompletion>(),
+        core::mem::size_of::<crate::exchange::WasiImportPending>(), core::mem::size_of::<crate::exchange::WasiBoundaryStep>());
 }
 
 #[test]

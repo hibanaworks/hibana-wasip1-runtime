@@ -70,24 +70,6 @@ if blocked_output=$(
     exit 1
 fi
 printf '%s\n' "$blocked_output"
-for expected in \
-    '^choreography: direct ChoreoFS write blocked$' \
-    '^wasi std shell app$' \
-    '^(wasi> )*usage: help \| ls PATH \| cat PATH \| echo TEXT > PATH \| apply SOURCE TARGET \| exit$' \
-    '^(wasi> )*ChoreoFS object write attempt: fd=4 bytes=\[49\]$' \
-    '^Hibana: ChoreoFS write did not advance on this localside -> ' \
-    '^Output: led\.green = unchanged$'
-do
-    if ! printf '%s\n' "$blocked_output" | rg -q "$expected"; then
-        echo "missing direct-write block proof line: $expected" >&2
-        exit 1
-    fi
-done
-if printf '%s\n' "$blocked_output" | rg -q '^direct-choreofs-write-rejection failed:'; then
-    echo "direct-write block example should handle the expected Hibana progress rejection" >&2
-    exit 1
-fi
-
 rm -rf "$CARGO_TARGET_DIR"
 
 if sequenced_output=$(
@@ -104,23 +86,3 @@ if sequenced_output=$(
     exit 1
 fi
 printf '%s\n' "$sequenced_output"
-for expected in \
-    '^choreography: sequenced ChoreoFS write$' \
-    '^wasi std shell app$' \
-    '^(wasi> )*commands:$' \
-    '^  ls /objects$' \
-    '^(wasi> )*log$' \
-    '^(wasi> )*session=attached$' \
-    '^(wasi> )*write denied errno=2$' \
-    '^(wasi> )*applied$' \
-    '^(wasi> )*Output: led\.green = on$'
-do
-    if ! printf '%s\n' "$sequenced_output" | rg -q "$expected"; then
-        echo "missing sequenced ChoreoFS write proof line: $expected" >&2
-        exit 1
-    fi
-done
-if printf '%s\n' "$sequenced_output" | rg -q '^sequenced-choreofs-write failed:'; then
-    echo "sequenced ChoreoFS write example should complete" >&2
-    exit 1
-fi

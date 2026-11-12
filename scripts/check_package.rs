@@ -57,20 +57,40 @@ fn check(root: &Path, target: &Path, evidence: &Path) -> Result<()> {
     let quoted = path.replace('\\', "\\\\").replace('"', "\\\"");
     // Cargo removes path dependencies from the publishable manifest. Its archive
     // verification must still compile the same source, rather than a registry copy.
-    let config = format!("patch.crates-io.hibana.path=\"{quoted}\"");
+    let runtime = root
+        .parent()
+        .ok_or("missing sibling workspace")?
+        .join("hibana-runtime")
+        .canonicalize()?;
+    let macros = runtime.join("macros").canonicalize()?;
+    let config = evidence.join("canonical-dependencies.toml");
+    let quoted_runtime = runtime
+        .to_str()
+        .ok_or("non-UTF-8 runtime path")?
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let quoted_macros = macros
+        .to_str()
+        .ok_or("non-UTF-8 macro path")?
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     fs::write(
-        evidence.join("core-patch.toml"),
-        format!("[patch.crates-io.hibana]\npath = \"{quoted}\"\n"),
+        &config,
+        format!(
+            "[patch.crates-io]\nhibana = {{ path = \"{quoted}\" }}\nhibana-runtime = {{ path = \"{quoted_runtime}\" }}\nhibana-runtime-macros = {{ path = \"{quoted_macros}\" }}\n"
+        ),
     )?;
+    let config = config.to_str().ok_or("non-UTF-8 package config")?;
     run(
         Command::new("cargo")
             .args([
                 "+stable",
                 "package",
+                "--offline",
                 "--locked",
                 "--allow-dirty",
                 "--config",
-                &config,
+                config,
             ])
             .current_dir(root)
             .env("CARGO_BUILD_JOBS", "1")
@@ -106,12 +126,39 @@ fn check(root: &Path, target: &Path, evidence: &Path) -> Result<()> {
                 "--manifest-path",
             ])
             .arg(&manifest)
-            .args(["--config", &config])
+            .args(["--config", config])
             .current_dir(root),
         &evidence.join("packaged-core-source.log"),
     )?;
     if packaged_identity.trim() != source {
         return Err("packaged source selected a different Hibana source".into());
+    }
+    for name in ["hibana-runtime", "hibana-runtime-macros"] {
+        let selected = run(
+            Command::new("cargo")
+                .args(["+stable", "pkgid", "--offline", "--locked", "-p", name])
+                .current_dir(root),
+            &evidence.join(format!("{name}-source.log")),
+        )?;
+        let packed = run(
+            Command::new("cargo")
+                .args([
+                    "+stable",
+                    "pkgid",
+                    "--offline",
+                    "--locked",
+                    "-p",
+                    name,
+                    "--manifest-path",
+                ])
+                .arg(&manifest)
+                .args(["--config", config])
+                .current_dir(root),
+            &evidence.join(format!("{name}-packaged-source.log")),
+        )?;
+        if selected != packed {
+            return Err(format!("package selected a different {name}").into());
+        }
     }
     if core_inputs(&core, &evidence.join("core-source-after.sha256"))? != before {
         return Err("core source changed during package verification".into());

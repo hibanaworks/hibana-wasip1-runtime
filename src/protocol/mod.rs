@@ -66,6 +66,7 @@ macro_rules! wire_payload {
     };
     ($wrapper:ident, $payload:ty, request, $schema:expr) => {
         wire_payload!(@impl $wrapper, $payload, $schema, ReceivedPayload<'a, Self>, input => input);
+        impl crate::choreofs::request::Sealed for $wrapper {}
         impl crate::choreofs::ChoreoFsRequest for $wrapper {
             type Request = Self;
             fn request(input: &ReceivedPayload<'_, Self>) -> Self {
@@ -76,6 +77,7 @@ macro_rules! wire_payload {
     };
     ($wrapper:ident, $payload:ty, write, $schema:expr, $row:expr) => {
         wire_payload!(@impl $wrapper, $payload, $schema, ReceivedPayload<'a, Self>, input => input);
+        impl crate::choreofs::request::Sealed for $wrapper {}
         impl crate::choreofs::ChoreoFsRequest for $wrapper {
             type Request = (FdWrite, FdWriteRow);
             fn request(input: &ReceivedPayload<'_, Self>) -> Self::Request {
@@ -162,6 +164,7 @@ pub const LABEL_WASI_PATH_FILESTAT_GET: u8 = 159;
 pub const LABEL_WASI_PATH_FILESTAT_GET_RET: u8 = 160;
 
 pub const WASIP1_IO_CHUNK_CAPACITY: usize = 96;
+pub const WASIP1_POLL_SUBSCRIPTION_CAPACITY: usize = 16;
 pub const WASIP1_PATH_CHUNK_CAPACITY: usize = 40;
 
 mod wasi;

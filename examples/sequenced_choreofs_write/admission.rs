@@ -2,13 +2,7 @@ use super::wasi_shell_demo_lib::transport;
 
 use hibana::{
     g,
-    runtime::{
-        SessionKitStorage,
-        ids::SessionId,
-        program::project,
-        transport::EndpointBinding,
-        wire::{CodecError, Payload, ReceivedPayload, WireEncode, WirePayload},
-    },
+    runtime::{SessionKitStorage, ids::SessionId, program::project, transport::EndpointBinding},
 };
 use hibana_wasip1_runtime::{
     choreofs::{ChoreoFsObject, ChoreoFsObjectSet, ChoreoFsRequest, FdSpec, ObjectId},
@@ -16,32 +10,9 @@ use hibana_wasip1_runtime::{
 };
 use std::rc::Rc;
 
-struct CloseWithTag(u8, u8);
-impl WireEncode for CloseWithTag {
-    fn encode_into(&self, out: &mut [u8]) -> Result<usize, CodecError> {
-        [self.0, self.1].encode_into(out)
-    }
-}
-impl WirePayload for CloseWithTag {
-    const SCHEMA_ID: u32 = 0x4430_0001;
-    type Decoded<'a> = ReceivedPayload<'a, Self>;
-    fn validate_payload(input: Payload<'_>) -> Result<(), CodecError> {
-        <[u8; 2]>::validate_payload(input)
-    }
-    fn decode_validated_payload<'a>(input: ReceivedPayload<'a, Self>) -> Self::Decoded<'a> {
-        input
-    }
-}
-impl ChoreoFsRequest for CloseWithTag {
-    type Request = FdCloseReq;
-    fn request(input: &ReceivedPayload<'_, Self>) -> FdCloseReq {
-        FdCloseReq(FdRequest::new(input.as_bytes()[0]))
-    }
-}
-
 #[hibana_runtime::main(super::wasi_shell_demo_lib::Events)]
 #[test]
-async fn parallel_received_requests_and_custom_payloads_materialize_objects()
+async fn parallel_received_standard_requests_materialize_objects()
 -> Result<(), hibana::EndpointError> {
     let objects = ChoreoFsObjectSet::new([
         ChoreoFsObject::writable(
@@ -59,7 +30,7 @@ async fn parallel_received_requests_and_custom_payloads_materialize_objects()
         ),
     ]);
     let fs = objects.choreofs();
-    type Close = g::Msg<201, CloseWithTag>;
+    type Close = g::Msg<201, FdCloseReq>;
     type Closed = g::Msg<202, FdClosedRet>;
     let global = g::seq(
         g::par(
@@ -108,7 +79,7 @@ async fn parallel_received_requests_and_custom_payloads_materialize_objects()
                 .send::<FdWriteObjectReqMsg>(&FdWriteObjectReq(FdWrite::new(4, b"new").unwrap()))
                 .await?;
             assert_eq!(writer.recv::<FdWriteObjectRetMsg>().await?.0.written(), 3);
-            writer.send::<Close>(&CloseWithTag(4, 7)).await?;
+            writer.send::<Close>(&FdCloseReq(FdRequest::new(4))).await?;
             assert_eq!(writer.recv::<Closed>().await?.0.errno(), 0);
             Ok(())
         };
@@ -144,7 +115,6 @@ async fn parallel_received_requests_and_custom_payloads_materialize_objects()
                 .await?;
             }
             let request = service.recv::<Close>().await?;
-            assert_eq!(request.as_bytes()[1], 7);
             let closed = fs.fd_close(request);
             service.send::<Closed>(&closed).await?;
         };

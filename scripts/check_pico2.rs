@@ -139,6 +139,8 @@ edition = "2024"
 [workspace]
 [dependencies]
 hibana-wasip1-runtime = {{ path = {} }}
+hibana = {{ path = {} , default-features = false }}
+hibana-runtime = {{ path = {} }}
 [profile.release]
 opt-level = "z"
 codegen-units = 1
@@ -146,7 +148,17 @@ panic = "abort"
 [lints.rust]
 long_running_const_eval = "forbid"
 "#,
-            quoted(root.to_str().ok_or("non-UTF-8 runtime path")?)
+            quoted(root.to_str().ok_or("non-UTF-8 runtime path")?),
+            quoted(
+                root.join("../hibana")
+                    .to_str()
+                    .ok_or("non-UTF-8 core path")?
+            ),
+            quoted(
+                root.join("../hibana-runtime")
+                    .to_str()
+                    .ok_or("non-UTF-8 executor path")?
+            )
         ),
     )?;
     let linker = project.join("resource.ld");
@@ -264,11 +276,11 @@ ASSERT(SIZEOF(.data) + SIZEOF(.bss) + SIZEOF(.stack) <= {RAM_LIMIT}, "runtime RA
     let types = [
         "guest_memory",
         "guest_storage",
-        "fd_bindings",
-        "request",
-        "completion",
-        "pending",
-        "boundary",
+        "bound_files",
+        "poll_request",
+        "poll_reply",
+        "transport_queue",
+        "session_kit",
     ];
     let type_sizes = types
         .into_iter()

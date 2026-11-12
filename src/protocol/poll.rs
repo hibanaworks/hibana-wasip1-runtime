@@ -1,7 +1,7 @@
 use super::{CodecError, PollOneoffReq, PollReadyRet, schema};
 use hibana::runtime::wire::{Payload, ReceivedPayload, WireEncode, WirePayload};
 
-const CAPACITY: usize = crate::exchange::FD_BINDING_CAPACITY;
+const CAPACITY: usize = super::WASIP1_POLL_SUBSCRIPTION_CAPACITY;
 
 /// Borrowed, validated WASI Preview 1 subscription records (48 bytes each).
 /// Clock precision, relative/absolute flags and fd interests retain their ABI values.
@@ -334,7 +334,9 @@ mod tests {
             core::mem::size_of::<PollReady>(),
             core::mem::size_of::<&[[u8; 32]]>()
         );
-        assert!(core::mem::size_of::<crate::WasiImportPending>() <= WASIP1_PENDING_BUDGET);
+        assert!(
+            core::mem::size_of::<crate::exchange::WasiImportPending>() <= WASIP1_PENDING_BUDGET
+        );
         PollOneoff::new(&[subscription(0); CAPACITY]).unwrap();
     }
 }

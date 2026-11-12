@@ -65,138 +65,118 @@ fn module() -> Vec<u8> {
 
 #[hibana_runtime::main(Clock(0))]
 #[test]
-async fn ordinary_close_is_forwarded_and_the_selected_close_stays_affine()
--> Result<(), ExchangeError> {
-    let module = module();
-    let mut memory = vec![0; crate::GUEST_MEMORY_PAGE_SIZE];
-    let mut storage = Box::new(HibanaWasiGuestStorage::uninit());
-    let mut bindings = FdBindingTable::empty();
-    bindings
-        .bind_fd(3, protocol::FdBinding::read(protocol::FdReadRow::Base))
-        .unwrap();
-    bindings
-        .bind_fd(4, protocol::FdBinding::write(protocol::FdWriteRow::Object))
-        .unwrap();
-    let guest = storage.init(&module, GuestMemory::new(&mut memory), bindings)?;
-    let io_protocol = g::seq(
-        g::seq(
-            g::send::<0, 1, protocol::FdCloseReqMsg>(),
-            g::send::<1, 0, protocol::FdCloseRetMsg>(),
-        ),
-        g::seq(
-            g::send::<0, 1, protocol::FdCloseReqMsg>(),
-            g::send::<1, 0, protocol::FdCloseRetMsg>(),
-        ),
-    );
-    let protocol = g::par(io_protocol, g::send::<0, 1, g::Msg<233, u32>>());
-    let p = project(&protocol);
-    let q: RoleProgram<1> = project(&protocol);
-    let queue = TransportQueue::new();
-    let queue = &queue;
-    let mut slab = vec![0; 1024 * 1024];
-    let mut kit = SessionKitStorage::uninit();
-    let rv = kit.init().rendezvous(&mut slab, queue).unwrap();
-    let mut vm = rv.enter(SessionId::new(40), &p).unwrap();
-    let mut io = rv.enter(SessionId::new(40), &q).unwrap();
-    let [mut vm, mut control_vm] = vm.par().unwrap();
-    let [mut io, mut control_io] = io.par().unwrap();
-    async {
+async fn each_real_wasm_close_uses_its_bound_endpoint() -> Result<(), ExchangeError> {
+    for close_errno in [0, 8] {
+        let module = module();
+        let mut memory = vec![0; crate::GUEST_MEMORY_PAGE_SIZE];
+        let protocol = g::seq(
+            g::seq(
+                g::send::<0, 1, protocol::FdCloseReqMsg>(),
+                g::send::<1, 0, protocol::FdCloseRetMsg>(),
+            ),
+            g::seq(
+                g::send::<2, 1, protocol::FdCloseReqMsg>(),
+                g::send::<1, 2, protocol::FdCloseRetMsg>(),
+            ),
+        );
+        let p: RoleProgram<0> = project(&protocol);
+        let q: RoleProgram<1> = project(&protocol);
+        let f: RoleProgram<2> = project(&protocol);
+        let queue = TransportQueue::new();
+        let mut slab = vec![0; 1024 * 1024];
+        let mut kit = SessionKitStorage::uninit();
+        let rv = kit.init().rendezvous(&mut slab, &queue).unwrap();
+        let root = rv.enter(SessionId::new(40), &p).unwrap();
+        let mut owner = rv.enter(SessionId::new(40), &q).unwrap();
+        let file = rv.enter(SessionId::new(40), &f).unwrap();
+        let object = crate::choreofs::ChoreoFsObject::new(
+            b"service/review",
+            crate::choreofs::ObjectId(1),
+            crate::choreofs::FdSpec::new(4, 64, 0),
+        );
+        let files = ChoreoFsFiles::new(root).file(object, file)?;
+        let mut storage = Box::new(HibanaWasiGuestStorage::uninit());
+        let guest = storage.init(&module, GuestMemory::new(&mut memory), files)?;
         async {
-            let FileBoundary::Closed { pending, file } = guest
-                .next_file::<protocol::FdClosedRet, 0>(&mut vm, 4)
-                .await?
-            else {
-                panic!("close was skipped")
+            async {
+                let (exit, files) = guest.run().await?;
+                assert_eq!(exit.status(), 0);
+                let (_, (file, ())) = files.into_parts();
+                let _original_endpoint = file.into_endpoint();
+                assert!(matches!(
+                    guest.run().await,
+                    Err(ExchangeError::GuestFilesConsumed)
+                ));
             };
-            assert_eq!(file.0.fd(), 4);
-            assert_eq!(file.0.errno(), 0);
-            control_vm.send::<g::Msg<233, u32>>(&42).await?;
-            assert_eq!(pending.guest.bindings.binding(3), None);
-            assert!(pending.guest.bindings.binding(4).is_some());
-            pending.complete(WasiImportCompletion::FdClose(protocol::FdClosedRet(
-                protocol::FdClosed::new_with_errno(4, 8),
-            )))?;
-            assert!(guest.bindings.binding(4).is_some());
-            let FileBoundary::Exit(exit) = guest
-                .next_file::<protocol::FdClosedRet, 0>(&mut vm, 4)
-                .await?
-            else {
-                panic!("guest did not exit")
+            async {
+                for expected in [3, 4] {
+                    let request = owner.recv::<protocol::FdCloseReqMsg>().await?;
+                    assert_eq!(protocol::FdCloseReq::request(&request).0.fd(), expected);
+                    owner
+                        .send::<protocol::FdCloseRetMsg>(&protocol::FdClosedRet(
+                            protocol::FdClosed::new_with_errno(
+                                expected,
+                                if expected == 3 { close_errno } else { 0 },
+                            ),
+                        ))
+                        .await?;
+                }
             };
-            assert_eq!(exit.status(), 0);
-        };
-        async {
-            for expected in [3, 4] {
-                let request = io.recv::<protocol::FdCloseReqMsg>().await?;
-                assert_eq!(protocol::FdCloseReq::request(&request).0.fd(), expected);
-                io.send::<protocol::FdCloseRetMsg>(&protocol::FdClosedRet(
-                    protocol::FdClosed::new(expected),
-                ))
-                .await?;
-            }
-            assert_eq!(control_io.recv::<g::Msg<233, u32>>().await?, 42);
-        };
-        Ok(())
+            Ok(())
+        }
+        .await?;
+        assert_eq!(
+            guest.machine.bindings.binding(3).is_some(),
+            close_errno != 0
+        );
+        assert_eq!(guest.machine.bindings.binding(4), None);
     }
-    .await
+    Ok(())
 }
 
 #[hibana_runtime::main(Clock(0))]
 #[test]
-async fn a_wrong_materialized_fd_is_rejected_before_returning_the_file() -> Result<(), ExchangeError>
-{
+async fn wrong_fd_reply_cannot_complete_or_replay_the_original_wasm_call()
+-> Result<(), ExchangeError> {
     let module = module();
     let mut memory = vec![0; crate::GUEST_MEMORY_PAGE_SIZE];
+    let protocol = g::seq(
+        g::send::<0, 1, protocol::FdCloseReqMsg>(),
+        g::send::<1, 0, protocol::FdCloseRetMsg>(),
+    );
+    let p: RoleProgram<0> = project(&protocol);
+    let q: RoleProgram<1> = project(&protocol);
+    let queue = TransportQueue::new();
+    let mut slab = vec![0; 1024 * 1024];
+    let mut kit = SessionKitStorage::uninit();
+    let rv = kit.init().rendezvous(&mut slab, &queue).unwrap();
+    let root = rv.enter(SessionId::new(41), &p).unwrap();
+    let mut owner = rv.enter(SessionId::new(41), &q).unwrap();
     let mut storage = Box::new(HibanaWasiGuestStorage::uninit());
     let guest = storage.init(
         &module,
         GuestMemory::new(&mut memory),
-        FdBindingTable::empty(),
+        ChoreoFsFiles::new(root),
     )?;
-    let io_protocol = g::seq(
-        g::send::<0, 1, protocol::FdCloseReqMsg>(),
-        g::send::<1, 0, protocol::FdCloseRetMsg>(),
-    );
-    let protocol = g::par(io_protocol, g::send::<0, 1, g::Msg<233, u32>>());
-    let p = project(&protocol);
-    let q: RoleProgram<1> = project(&protocol);
-    let queue = TransportQueue::new();
-    let queue = &queue;
-    let mut slab = vec![0; 1024 * 1024];
-    let mut kit = SessionKitStorage::uninit();
-    let rv = kit.init().rendezvous(&mut slab, queue).unwrap();
-    let mut vm = rv.enter(SessionId::new(41), &p).unwrap();
-    let mut io = rv.enter(SessionId::new(41), &q).unwrap();
-    let [mut vm, mut control_vm] = vm.par().unwrap();
-    let [mut io, mut control_io] = io.par().unwrap();
-    control_vm.send::<g::Msg<233, u32>>(&42).await?;
-    assert_eq!(control_io.recv::<g::Msg<233, u32>>().await?, 42);
-
     async {
         async {
-            let error = match guest
-                .next_file::<protocol::FdClosedRet, 0>(&mut vm, 4)
-                .await
-            {
-                Err(error) => error,
-                Ok(_) => panic!("wrong fd was admitted"),
-            };
             assert!(matches!(
-                error,
-                ExchangeError::ReturnFdMismatch {
+                guest.run().await,
+                Err(ExchangeError::ReturnFdMismatch {
                     expected_fd: 3,
                     actual_fd: 4,
                     ..
-                }
+                })
             ));
             assert!(matches!(
-                guest.resume_wasi_boundary(protocol::BudgetRun::new(0, 0, 100)),
+                guest.run().await,
                 Err(ExchangeError::Wasm(WasmError::PendingCall))
             ));
         };
         async {
-            io.recv::<protocol::FdCloseReqMsg>().await?;
-            io.send::<protocol::FdCloseRetMsg>(&protocol::FdClosedRet(protocol::FdClosed::new(4)))
+            owner.recv::<protocol::FdCloseReqMsg>().await?;
+            owner
+                .send::<protocol::FdCloseRetMsg>(&protocol::FdClosedRet(protocol::FdClosed::new(4)))
                 .await?;
         };
         Ok(())
@@ -206,52 +186,383 @@ async fn a_wrong_materialized_fd_is_rejected_before_returning_the_file() -> Resu
 
 #[hibana_runtime::main(Clock(0))]
 #[test]
-async fn cancelling_after_an_io_request_cannot_replay_the_syscall() -> Result<(), ExchangeError> {
+async fn cancellation_retains_bindings_and_cannot_reissue_an_accepted_import()
+-> Result<(), ExchangeError> {
     let module = module();
     let mut memory = vec![0; crate::GUEST_MEMORY_PAGE_SIZE];
+    let protocol = g::seq(
+        g::send::<0, 1, protocol::FdCloseReqMsg>(),
+        g::send::<1, 0, protocol::FdCloseRetMsg>(),
+    );
+    let p: RoleProgram<0> = project(&protocol);
+    let q: RoleProgram<1> = project(&protocol);
+    let queue = TransportQueue::new();
+    let mut slab = vec![0; 1024 * 1024];
+    let mut kit = SessionKitStorage::uninit();
+    let rv = kit.init().rendezvous(&mut slab, &queue).unwrap();
+    let root = rv.enter(SessionId::new(42), &p).unwrap();
+    let mut owner = rv.enter(SessionId::new(42), &q).unwrap();
     let mut storage = Box::new(HibanaWasiGuestStorage::uninit());
     let guest = storage.init(
         &module,
         GuestMemory::new(&mut memory),
-        FdBindingTable::empty(),
+        ChoreoFsFiles::new(root),
     )?;
-    let io_protocol = g::seq(
-        g::send::<0, 1, protocol::FdCloseReqMsg>(),
-        g::send::<1, 0, protocol::FdCloseRetMsg>(),
-    );
-    let protocol = g::par(io_protocol, g::send::<0, 1, g::Msg<233, u32>>());
-    let p = project(&protocol);
-    let q: RoleProgram<1> = project(&protocol);
-    let queue = TransportQueue::new();
-    let queue = &queue;
-    let mut slab = vec![0; 1024 * 1024];
-    let mut kit = SessionKitStorage::uninit();
-    let rv = kit.init().rendezvous(&mut slab, queue).unwrap();
-    let mut vm = rv.enter(SessionId::new(42), &p).unwrap();
-    let mut io = rv.enter(SessionId::new(42), &q).unwrap();
-    let [mut vm, mut control_vm] = vm.par().unwrap();
-    let [mut io, mut control_io] = io.par().unwrap();
-    control_vm.send::<g::Msg<233, u32>>(&42).await?;
-    assert_eq!(control_io.recv::<g::Msg<233, u32>>().await?, 42);
-
     let result = hibana_runtime::race(
         async {
-            let _ = guest
-                .next_file::<protocol::FdClosedRet, 0>(&mut vm, 4)
-                .await
-                .unwrap();
+            guest.run().await.unwrap();
             Ok::<(), u8>(())
         },
         async {
-            io.recv::<protocol::FdCloseReqMsg>().await.unwrap();
+            owner.recv::<protocol::FdCloseReqMsg>().await.unwrap();
             Err::<(), u8>(1)
         },
     )
     .await;
     assert_eq!(result, Err(1));
+    assert!(guest.files.is_some());
     assert!(matches!(
-        guest.resume_wasi_boundary(protocol::BudgetRun::new(0, 0, 100)),
+        guest.run().await,
         Err(ExchangeError::Wasm(WasmError::PendingCall))
     ));
+    Ok(())
+}
+
+fn write_module(path: &[u8]) -> Vec<u8> {
+    // A real module: path_open(3,path), fd_write(4,"payload"), fd_close(4),
+    // proc_exit(close_errno). The latter distinguishes a real completion from
+    // merely receiving or buffering a frame.
+    let mut module = b"\0asm\x01\0\0\0".to_vec();
+    fn leb(mut n: usize, out: &mut Vec<u8>) {
+        loop {
+            let b = (n & 127) as u8;
+            n >>= 7;
+            out.push(b | if n == 0 { 0 } else { 128 });
+            if n == 0 {
+                break;
+            }
+        }
+    }
+    fn section(module: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
+        module.push(tag);
+        leb(bytes.len(), module);
+        module.extend_from_slice(bytes);
+    }
+    section(
+        &mut module,
+        1,
+        &[
+            5, 0x60, 9, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f, 0x60, 4,
+            0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 1, 0x7f, 0, 0x60, 0, 0,
+        ],
+    );
+    let mut imports = vec![4];
+    for (name, ty) in [
+        (b"path_open".as_slice(), 0),
+        (b"fd_write".as_slice(), 1),
+        (b"fd_close".as_slice(), 2),
+        (b"proc_exit".as_slice(), 3),
+    ] {
+        let namespace = b"wasi_snapshot_preview1";
+        imports.push(namespace.len() as u8);
+        imports.extend_from_slice(namespace);
+        imports.push(name.len() as u8);
+        imports.extend_from_slice(name);
+        imports.extend_from_slice(&[0, ty]);
+    }
+    section(&mut module, 2, &imports);
+    section(&mut module, 3, &[1, 4]);
+    section(&mut module, 5, &[1, 0, 1]);
+    section(
+        &mut module,
+        7,
+        &[1, 6, b'_', b's', b't', b'a', b'r', b't', 0, 4],
+    );
+    let body = [
+        0,
+        0x41,
+        3,
+        0x41,
+        0,
+        0x41,
+        32,
+        0x41,
+        path.len() as u8,
+        0x41,
+        0,
+        0x42,
+        0xc0,
+        0,
+        0x42,
+        0,
+        0x41,
+        0,
+        0x41,
+        0,
+        0x10,
+        0,
+        0x1a,
+        0x41,
+        4,
+        0x41,
+        0xc0,
+        0,
+        0x41,
+        1,
+        0x41,
+        4,
+        0x10,
+        1,
+        0x1a,
+        0x41,
+        4,
+        0x10,
+        2,
+        0x10,
+        3,
+        0x0b,
+    ];
+    let mut code = vec![1];
+    leb(body.len(), &mut code);
+    code.extend_from_slice(&body);
+    section(&mut module, 10, &code);
+    let mut data = vec![1, 0, 0x41, 0, 0x0b];
+    let mut bytes = vec![0; 87];
+    bytes[32..32 + path.len()].copy_from_slice(path);
+    bytes[64..68].copy_from_slice(&80u32.to_le_bytes());
+    bytes[68..72].copy_from_slice(&7u32.to_le_bytes());
+    bytes[80..87].copy_from_slice(b"payload");
+    leb(bytes.len(), &mut data);
+    data.extend_from_slice(&bytes);
+    section(&mut module, 11, &data);
+    module
+}
+
+#[hibana_runtime::main(Clock(0))]
+#[test]
+async fn mounted_open_write_close_reach_choreofs_and_the_real_owner_effect()
+-> Result<(), ExchangeError> {
+    use crate::choreofs::{ChoreoFsObject, ChoreoFsObjectSet, FdSpec, ObjectId};
+    let module = write_module(b"service/review");
+    let mut memory = vec![0; crate::GUEST_MEMORY_PAGE_SIZE];
+    let protocol = g::seq(
+        g::seq(
+            g::send::<2, 1, protocol::PathOpenReqMsg>(),
+            g::send::<1, 2, protocol::PathOpenRetMsg>(),
+        ),
+        g::seq(
+            g::seq(
+                g::send::<2, 1, protocol::FdWriteObjectReqMsg>(),
+                g::send::<1, 2, protocol::FdWriteObjectRetMsg>(),
+            ),
+            g::seq(
+                g::send::<2, 1, protocol::FdCloseReqMsg>(),
+                g::send::<1, 2, protocol::FdCloseRetMsg>(),
+            ),
+        ),
+    );
+    // Root has an unrelated allowed operation. A mistaken default/root dispatch
+    // cannot accidentally satisfy any of the three mounted-file messages.
+    let protocol = g::par(protocol, g::send::<0, 1, g::Msg<233, u32>>());
+    let p: RoleProgram<0> = project(&protocol);
+    let q: RoleProgram<1> = project(&protocol);
+    let f: RoleProgram<2> = project(&protocol);
+    let queue = TransportQueue::new();
+    let mut slab = vec![0; 1024 * 1024];
+    let mut kit = SessionKitStorage::uninit();
+    let rv = kit.init().rendezvous(&mut slab, &queue).unwrap();
+    let mut root = rv.enter(SessionId::new(43), &p).unwrap();
+    let mut owner = rv.enter(SessionId::new(43), &q).unwrap();
+    let file = rv.enter(SessionId::new(43), &f).unwrap();
+    root.send::<g::Msg<233, u32>>(&42).await?;
+    let [mut io, mut control] = owner.par().unwrap();
+    assert_eq!(control.recv::<g::Msg<233, u32>>().await?, 42);
+    let object = ChoreoFsObject::writable(
+        b"service/review",
+        ObjectId(1),
+        FdSpec::new(4, 64, 0),
+        protocol::FdBinding::write(protocol::FdWriteRow::Object),
+    );
+    let objects = ChoreoFsObjectSet::new([object]);
+    let fs = objects.choreofs();
+    let files = ChoreoFsFiles::new(root).file(object, file)?;
+    let mut storage = Box::new(HibanaWasiGuestStorage::uninit());
+    let guest = storage.init(&module, GuestMemory::new(&mut memory), files)?;
+    let mut content = Vec::new();
+    let mut actual_effects = Vec::new();
+    async {
+        async {
+            let (exit, _files) = guest.run().await?;
+            assert_eq!(exit.status(), 0);
+        };
+        async {
+            let opened = fs
+                .path_open(io.recv::<protocol::PathOpenReqMsg>().await?)
+                .opened_ret();
+            assert_eq!(opened.0.errno(), 0);
+            io.send::<protocol::PathOpenRetMsg>(&opened).await?;
+            let written = {
+                let write = fs.fd_write(io.recv::<protocol::FdWriteObjectReqMsg>().await?);
+                assert!(write.is_writable());
+                content.extend_from_slice(write.bytes());
+                write.written()
+            };
+            io.send::<protocol::FdWriteObjectRetMsg>(&written).await?;
+            let closed = fs.fd_close(io.recv::<protocol::FdCloseReqMsg>().await?);
+            assert_eq!(closed.0.errno(), 0);
+            actual_effects.push(content.clone());
+            io.send::<protocol::FdCloseRetMsg>(&closed).await?;
+        };
+        Ok(())
+    }
+    .await?;
+    assert_eq!(actual_effects, [b"payload".to_vec()]);
+    Ok(())
+}
+
+#[hibana_runtime::main(Clock(0))]
+#[test]
+async fn a_directory_reply_cannot_alias_a_mounted_file_descriptor() -> Result<(), ExchangeError> {
+    use crate::choreofs::{ChoreoFsObject, FdSpec, ObjectId};
+    let module = write_module(b"private/log");
+    let mut memory = vec![0; crate::GUEST_MEMORY_PAGE_SIZE];
+    let protocol = g::par(
+        g::seq(
+            g::send::<0, 1, protocol::PathOpenReqMsg>(),
+            g::send::<1, 0, protocol::PathOpenRetMsg>(),
+        ),
+        g::send::<2, 1, g::Msg<233, u32>>(),
+    );
+    let p: RoleProgram<0> = project(&protocol);
+    let q: RoleProgram<1> = project(&protocol);
+    let f: RoleProgram<2> = project(&protocol);
+    let queue = TransportQueue::new();
+    let mut slab = vec![0; 1024 * 1024];
+    let mut kit = SessionKitStorage::uninit();
+    let rv = kit.init().rendezvous(&mut slab, &queue).unwrap();
+    let root = rv.enter(SessionId::new(44), &p).unwrap();
+    let mut owner = rv.enter(SessionId::new(44), &q).unwrap();
+    let mut file = rv.enter(SessionId::new(44), &f).unwrap();
+    file.send::<g::Msg<233, u32>>(&42).await?;
+    let [mut io, mut control] = owner.par().unwrap();
+    assert_eq!(control.recv::<g::Msg<233, u32>>().await?, 42);
+    let files = ChoreoFsFiles::new(root).file(
+        ChoreoFsObject::new(b"service/review", ObjectId(1), FdSpec::new(4, 64, 0)),
+        file,
+    )?;
+    let mut storage = Box::new(HibanaWasiGuestStorage::uninit());
+    let guest = storage.init(&module, GuestMemory::new(&mut memory), files)?;
+    async {
+        async {
+            assert!(matches!(
+                guest.run().await,
+                Err(ExchangeError::ReservedFileDescriptor(4))
+            ));
+            assert!(matches!(
+                guest.run().await,
+                Err(ExchangeError::Wasm(WasmError::PendingCall))
+            ));
+        };
+        async {
+            io.recv::<protocol::PathOpenReqMsg>().await?;
+            io.send::<protocol::PathOpenRetMsg>(&protocol::PathOpenedRet(
+                protocol::PathOpened::new_with_binding(
+                    4,
+                    0,
+                    protocol::FdBinding::write(protocol::FdWriteRow::Object),
+                ),
+            ))
+            .await?;
+        };
+        Ok(())
+    }
+    .await
+}
+
+#[test]
+fn failed_bound_guest_initialization_cannot_reinitialize_or_drop_unwritten_endpoints() {
+    let protocol = g::seq(
+        g::send::<0, 1, protocol::FdCloseReqMsg>(),
+        g::send::<1, 0, protocol::FdCloseRetMsg>(),
+    );
+    let app: RoleProgram<0> = project(&protocol);
+    let queue = TransportQueue::new();
+    let mut slab = vec![0; 1024 * 1024];
+    let mut kit = SessionKitStorage::uninit();
+    let rv = kit.init().rendezvous(&mut slab, &queue).unwrap();
+    let first = rv.enter(SessionId::new(45), &app).unwrap();
+    let second = rv.enter(SessionId::new(46), &app).unwrap();
+    let mut first_memory = vec![0; crate::GUEST_MEMORY_PAGE_SIZE];
+    let mut second_memory = vec![0; crate::GUEST_MEMORY_PAGE_SIZE];
+    let mut storage = Box::new(HibanaWasiGuestStorage::uninit());
+    assert!(matches!(
+        storage.init(
+            &[],
+            GuestMemory::new(&mut first_memory),
+            ChoreoFsFiles::new(first)
+        ),
+        Err(ExchangeError::Wasm(_))
+    ));
+    assert!(matches!(
+        storage.init(
+            &[],
+            GuestMemory::new(&mut second_memory),
+            ChoreoFsFiles::new(second)
+        ),
+        Err(ExchangeError::GuestStorageConsumed)
+    ));
+    drop(storage);
+}
+
+#[hibana_runtime::main(Clock(0))]
+#[test]
+async fn a_mounted_file_without_the_global_close_cannot_emit_an_effect_request()
+-> Result<(), ExchangeError> {
+    use crate::choreofs::{ChoreoFsObject, FdSpec, ObjectId};
+    let module = module();
+    let mut memory = vec![0; crate::GUEST_MEMORY_PAGE_SIZE];
+    let protocol = g::seq(
+        g::send::<2, 1, g::Msg<233, u32>>(),
+        g::seq(
+            g::send::<0, 1, protocol::FdCloseReqMsg>(),
+            g::send::<1, 0, protocol::FdCloseRetMsg>(),
+        ),
+    );
+    let root_program: RoleProgram<0> = project(&protocol);
+    let file_program: RoleProgram<2> = project(&protocol);
+    let owner_program: RoleProgram<1> = project(&protocol);
+    let queue = TransportQueue::new();
+    let mut slab = vec![0; 1024 * 1024];
+    let mut kit = SessionKitStorage::uninit();
+    let rv = kit.init().rendezvous(&mut slab, &queue).unwrap();
+    let root = rv.enter(SessionId::new(47), &root_program).unwrap();
+    let mut file = rv.enter(SessionId::new(47), &file_program).unwrap();
+    let mut owner = rv.enter(SessionId::new(47), &owner_program).unwrap();
+    file.send::<g::Msg<233, u32>>(&42).await?;
+    assert_eq!(owner.recv::<g::Msg<233, u32>>().await?, 42);
+    let files = ChoreoFsFiles::new(root).file(
+        ChoreoFsObject::new(b"service/review", ObjectId(1), FdSpec::new(4, 64, 0)),
+        file,
+    )?;
+    let mut storage = Box::new(HibanaWasiGuestStorage::uninit());
+    let guest = storage.init(&module, GuestMemory::new(&mut memory), files)?;
+    async {
+        async {
+            assert!(matches!(guest.run().await, Err(ExchangeError::Endpoint(_))));
+        };
+        async {
+            let request = owner.recv::<protocol::FdCloseReqMsg>().await?;
+            assert_eq!(protocol::FdCloseReq::request(&request).0.fd(), 3);
+            owner
+                .send::<protocol::FdCloseRetMsg>(&protocol::FdClosedRet(protocol::FdClosed::new(3)))
+                .await?;
+        };
+        Ok(())
+    }
+    .await?;
+    assert!(
+        queue.is_drained(),
+        "unadmitted file operation emitted a frame"
+    );
     Ok(())
 }

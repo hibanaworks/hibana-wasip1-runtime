@@ -1,9 +1,9 @@
 # hibana-wasip1-runtime
 
-Development checkpoint `progress-20261112` publishes work in progress, not a
-release or a complete-gate success. Its path dependency selects the canonical
-sibling Hibana checkout; use Hibana's same checkpoint tag to reproduce it.
-Ordinary CI runs on branch pushes and pull requests, not progress tags.
+This development source replaces caller-supplied WASI completion with files
+bound to actual Endpoints. Consumer globals/localsides still require migration;
+this is not qualification of all ChoreoFix tasks. Progress tags are source
+backups, not releases or full-application gate successes.
 
 `hibana-wasip1-runtime` is a Rust 2024, `#![no_std]`, bounded WASI Preview 1
 runtime boundary for Wasm guests that advance under Hibana choreography.
@@ -16,9 +16,9 @@ received.
 ```text
 WASI P1 guest
   -> GuestMemory
-  -> HibanaWasiGuest::resume_wasi_boundary(..., BudgetRun)
-  -> WasiBoundaryStep
-  -> WasiImportRequest / WasiImportCompletion
+  -> HibanaWasiGuest::run()
+  -> path/fd bound to its owned Endpoint
+  -> typed request and matching reply
   -> Hibana Endpoint send::<protocol::*ReqMsg>() / recv::<protocol::*RetMsg>()
 ```
 
@@ -30,7 +30,7 @@ This development checkout uses Hibana `0.10.0` from the canonical sibling
 
 ## Development dependency
 
-Keep this repository beside the current `hibana` checkout. Applications in the
+Keep this repository beside the current `hibana` and `hibana-runtime` checkouts. Applications in the
 same workspace select this source directly:
 
 ```toml
@@ -44,69 +44,43 @@ This crate is for embedding a WASI P1 guest inside a Hibana protocol. The guest
 executes until it reaches a visible boundary, and that boundary becomes a typed
 protocol event.
 
-The core path is:
-
-1. caller provides a Wasm module, `GuestMemory`, fd bindings, and Hibana
-   endpoint;
-2. `resume_wasi_boundary(..., BudgetRun)` runs the guest with explicit fuel;
-3. the runtime stops at budget exhaustion, a supported WASI import,
-   `memory.grow`, or process exit;
-4. supported imports become `WasiImportRequest` values that the caller sends
-   through typed Hibana endpoint operations;
-5. the outside local role answers with the matching `protocol::*RetMsg`;
-6. the runtime performs checked writeback and resumes only through the consumed
-   pending event.
-
-Authority lives in choreography. The runtime can decode an import and preserve
-the ABI contract, but it does not decide which operation is allowed in a given
-session.
-
-## Public Surface
-
-There are four public surfaces:
-
-| Surface | Used for | Main names |
-| --- | --- | --- |
-| Engine stepper | running the guest to a WASI boundary | `HibanaWasiGuestStorage`, `HibanaWasiGuest`, `BudgetRun`, `WasiBoundaryStep`, `WasiImportPending`, `WasiMemoryGrowPending`, `WasiImportRequest`, `WasiImportCompletion` |
-| Guest memory | caller-owned WASM linear-memory backing | `GuestMemory`, `GUEST_MEMORY_PAGE_SIZE`, `DEFAULT_GUEST_MEMORY_BYTES` |
-| Protocol payloads | Hibana message payloads for WASI P1 imports and memory growth | `protocol::*ReqMsg`, `protocol::*RetMsg`, `MemoryGrowReqMsg`, `MemoryGrowRetMsg` |
-| ChoreoFS facts | object and fd facts a local role can use while answering admitted WASI calls | `ChoreoFsObjectSet`, `ChoreoFs`, `ChoreoFsOpen`, `ChoreoFsRead`, `ChoreoFsReadDir`, `ChoreoFsWrite`, `FdBindingTable` |
-
-Application code should read the global choreography and the local-side endpoint
-operations. It should not need to reverse-engineer a hidden syscall table or a
-host callback registry.
-
-## Runtime Contract
-
-The runtime advances through one explicit operation:
+The caller binds filesystem objects to real Endpoint values before executing
+any Wasm. The runtime owns those bindings until exit and exchanges each import
+through the bound endpoint. The receiver consumes the real `ReceivedPayload`
+with ChoreoFS, operates on its data and sends the reply from that same global.
+There is no public raw pending-call completion or closed-file mailbox API.
 
 ```rust,ignore
-let step = guest
-    .resume_wasi_boundary(protocol::BudgetRun::new(run_id, generation, fuel))?;
+let files = ChoreoFsFiles::new(process_io)
+    .file(review_object, review_endpoint)?;
+let guest = storage.init(module, GuestMemory::new(memory), files)?;
+let (exit, files) = guest.run().await?;
 ```
 
-Each resume returns exactly one visible state:
+The mounted path, fd and initial descriptor metadata are immutable data.
+Preopened files retain their declared read/write binding; those data do not
+permit an operation absent from the global. Each mounted file owns its affine
+Endpoint; no callback, permission table or second progress cursor selects a
+business action after a generic close. Duplicate paths/fds are rejected before
+execution. A mounted open must return its declared fd, and the directory owner
+cannot return a mounted fd for another object. Unmounted directory objects and
+process I/O use the root endpoint. The integration must put shared objects in
+the mounted files; declaring them private directory data is not certification
+of a shared-effect boundary.
 
-- `WasiBoundaryStep::ImportPending`: a supported WASI import was lowered to a
-  typed request and must be sent through the endpoint, answered, and completed
-  with the matching return value;
-- `WasiBoundaryStep::MemoryGrowPending`: `memory.grow` was requested and must
-  be sent through the endpoint, then granted or rejected by `MemoryGrowRetMsg`;
-- `WasiBoundaryStep::BudgetExpired`: fuel ended before another visible
-  boundary;
-- `WasiBoundaryStep::Exit`: the guest called `proc_exit` or returned from start.
+`run()` retains the exact filesystem on cancellation. An interrupted import
+remains pending in the interpreter and cannot be supplied another completion,
+replayed or resumed with another run's filesystem. On successful exit, the
+caller recovers the actual owned endpoints with `files.into_parts()` and
+`file.into_endpoint()`. Initial storage is one-shot, including failed loads.
+
+The public surfaces are bound guest/storage, filesystem bindings, guest memory,
+WASI protocol payloads and receiver-side ChoreoFS materializations. All are
+`no_std`; file storage grows with the declared bindings without heap allocation.
 
 Unsupported imports fail closed while the import plan is built. Known imports
-with wrong signatures fail before guest execution begins. Completion is linear:
-`WasiImportPending::complete(...)` and `WasiMemoryGrowPending::complete(...)`
-consume the pending value, so a response cannot be reused for a later import.
-Each token retains an exclusive borrow of its original guest and fd bindings.
-Completion takes only the typed response; it cannot be directed to another guest,
-and execution cannot resume while the token remains live. `request()` on an
-import returns a validated borrowed view; the token stores the VM call itself,
-without a second call enum or a retained copy of the protocol request.
-`HibanaWasiGuestStorage` is one-shot even when initialization fails, so partially
-initialized in-place storage is never retried.
+with wrong signatures fail before guest execution begins. Completion is internal to the bound driver: it consumes the
+original interpreter call only after the actual endpoint reply is received.
 Every message payload has a stable Hibana `SCHEMA_ID`; malformed or
 non-canonical bytes are rejected before decode. Multi-region ABI writeback is
 prepared in full before publication, so an invalid later range cannot leave an
@@ -163,7 +137,9 @@ prefix and the guest may write the remainder. Directory requests must use a
 buffer of at most 96 bytes. Larger directory buffers are rejected, because
 silently shortening a directory read can be mistaken for end of directory.
 Path payloads at most 40 bytes,
-and the fd table holds 16 live bindings while accepting any `u8` fd number.
+and fd metadata has one direct slot for each `u8` fd number. Mounted file
+metadata is initialized with its actual Endpoint binding; no separate live-fd
+capacity limits the number of mounted objects.
 
 The current Wasm profile is bounded as follows:
 
@@ -200,47 +176,10 @@ let memory_grow = g::seq(
 let program = g::route(memory_grow, fd_read).roll();
 ```
 
-The guest-running role is small because Hibana already owns endpoint progress.
-The following is an excerpt; the repository examples contain the exhaustive,
-compiled match over all admitted imports:
-
-```rust,ignore
-async fn run_guest<const ROLE: u8>(
-    guest: &mut HibanaWasiGuest<'_>,
-    endpoint: &mut hibana::Endpoint<'_, ROLE>,
-) -> Result<i32, Error> {
-    let mut run_id = 1u16;
-    loop {
-        match guest.resume_wasi_boundary(protocol::BudgetRun::new(run_id, 0, 100_000))? {
-            WasiBoundaryStep::ImportPending(pending) => {
-                match pending.request()? {
-                    WasiImportRequest::FdRead(request) => {
-                        endpoint.send::<protocol::FdReadReqMsg>(&request).await?;
-                        let done = endpoint.recv::<protocol::FdReadRetMsg>().await?;
-                        pending.complete(WasiImportCompletion::FdRead(done))?;
-                    }
-                    WasiImportRequest::FdWriteObject(request) => {
-                        endpoint.send::<protocol::FdWriteObjectReqMsg>(&request).await?;
-                        let done = endpoint.recv::<protocol::FdWriteObjectRetMsg>().await?;
-                        pending.complete(WasiImportCompletion::FdWriteObject(done))?;
-                    }
-                    // Other admitted imports follow the same direct Hibana row shape:
-                    // send the matching protocol::*ReqMsg, receive protocol::*RetMsg,
-                    // then complete the pending import with WasiImportCompletion.
-                }
-            }
-            WasiBoundaryStep::MemoryGrowPending(pending) => {
-                let request = pending.request();
-                endpoint.send::<protocol::MemoryGrowReqMsg>(&request).await?;
-                let decision = endpoint.recv::<protocol::MemoryGrowRetMsg>().await?;
-                pending.complete(decision)?;
-            }
-            WasiBoundaryStep::BudgetExpired(_) => run_id = run_id.wrapping_add(1),
-            WasiBoundaryStep::Exit(exit) => return Ok(exit.status() as i32),
-        }
-    }
-}
-```
+The guest-running role supplies its actual bound filesystem and awaits
+`guest.run()`. ABI dispatch belongs to this library. Application business
+receivers retain direct Endpoint receives, data/effect handling and replies;
+they do not receive a generic file to reinterpret as another workflow.
 
 The answering role is ordinary Hibana local-side code. At route boundaries it
 uses `offer()`. Inside the selected arm, it uses typed `recv()` and `send()` for
@@ -250,8 +189,8 @@ the request and return messages that the global choreography admitted.
 let branch = endpoint.offer().await?;
 
 if branch.label() == protocol::LABEL_WASI_FD_READ {
-    let protocol::FdReadReq(request) = branch.recv::<protocol::FdReadReqMsg>().await?;
-    let read = choreofs.fd_read(request);
+    let received = branch.recv::<protocol::FdReadReqMsg>().await?;
+    let read = choreofs.fd_read(received);
     let (response, next_offset) = read.read_from(offset)?;
     offset = next_offset;
     endpoint.send::<protocol::FdReadRetMsg>(&response).await?;
