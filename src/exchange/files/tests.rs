@@ -111,7 +111,7 @@ async fn each_real_wasm_close_uses_its_bound_endpoint() -> Result<(), ExchangeEr
             async {
                 for expected in [3, 4] {
                     let request = owner.recv::<protocol::FdCloseReqMsg>().await?;
-                    assert_eq!(protocol::FdCloseReq::request(&request).0.fd(), expected);
+                    assert_eq!(protocol::FdCloseReq::request(&request).fd(), expected);
                     owner
                         .send::<protocol::FdCloseRetMsg>(&protocol::FdClosedRet(
                             protocol::FdClosed::new_with_errno(
@@ -232,6 +232,54 @@ fn write_module(path: &[u8]) -> Vec<u8> {
     // A real module: path_open(3,path), fd_write(4,"payload"), fd_close(4),
     // proc_exit(close_errno). The latter distinguishes a real completion from
     // merely receiving or buffering a frame.
+    let body = [
+        0,
+        0x41,
+        3,
+        0x41,
+        0,
+        0x41,
+        32,
+        0x41,
+        path.len() as u8,
+        0x41,
+        0,
+        0x42,
+        0xc0,
+        0,
+        0x42,
+        0,
+        0x41,
+        0,
+        0x41,
+        0,
+        0x10,
+        0,
+        0x1a,
+        0x41,
+        4,
+        0x41,
+        0xc0,
+        0,
+        0x41,
+        1,
+        0x41,
+        4,
+        0x10,
+        1,
+        0x1a,
+        0x41,
+        4,
+        0x10,
+        2,
+        0x10,
+        3,
+        0x0b,
+    ];
+    file_module(path, &body)
+}
+
+fn file_module(path: &[u8], body: &[u8]) -> Vec<u8> {
     let mut module = b"\0asm\x01\0\0\0".to_vec();
     fn leb(mut n: usize, out: &mut Vec<u8>) {
         loop {
@@ -278,53 +326,9 @@ fn write_module(path: &[u8]) -> Vec<u8> {
         7,
         &[1, 6, b'_', b's', b't', b'a', b'r', b't', 0, 4],
     );
-    let body = [
-        0,
-        0x41,
-        3,
-        0x41,
-        0,
-        0x41,
-        32,
-        0x41,
-        path.len() as u8,
-        0x41,
-        0,
-        0x42,
-        0xc0,
-        0,
-        0x42,
-        0,
-        0x41,
-        0,
-        0x41,
-        0,
-        0x10,
-        0,
-        0x1a,
-        0x41,
-        4,
-        0x41,
-        0xc0,
-        0,
-        0x41,
-        1,
-        0x41,
-        4,
-        0x10,
-        1,
-        0x1a,
-        0x41,
-        4,
-        0x10,
-        2,
-        0x10,
-        3,
-        0x0b,
-    ];
     let mut code = vec![1];
     leb(body.len(), &mut code);
-    code.extend_from_slice(&body);
+    code.extend_from_slice(body);
     section(&mut module, 10, &code);
     let mut data = vec![1, 0, 0x41, 0, 0x0b];
     let mut bytes = vec![0; 87];
@@ -356,8 +360,8 @@ async fn mounted_open_write_close_reach_choreofs_and_the_real_owner_effect()
                 g::send::<1, 2, protocol::FdWriteObjectRetMsg>(),
             ),
             g::seq(
-                g::send::<2, 1, protocol::FdCloseReqMsg>(),
-                g::send::<1, 2, protocol::FdCloseRetMsg>(),
+                g::send::<2, 1, protocol::FdCloseObjectReqMsg>(),
+                g::send::<1, 2, protocol::FdCloseObjectRetMsg>(),
             ),
         ),
     );
@@ -408,15 +412,170 @@ async fn mounted_open_write_close_reach_choreofs_and_the_real_owner_effect()
                 write.written()
             };
             io.send::<protocol::FdWriteObjectRetMsg>(&written).await?;
-            let closed = fs.fd_close(io.recv::<protocol::FdCloseReqMsg>().await?);
+            let closed = fs.fd_close(io.recv::<protocol::FdCloseObjectReqMsg>().await?);
             assert_eq!(closed.0.errno(), 0);
             actual_effects.push(content.clone());
-            io.send::<protocol::FdCloseRetMsg>(&closed).await?;
+            io.send::<protocol::FdCloseObjectRetMsg>(&closed).await?;
         };
         Ok(())
     }
     .await?;
     assert_eq!(actual_effects, [b"payload".to_vec()]);
+    Ok(())
+}
+
+#[hibana_runtime::main(Clock(0))]
+#[test]
+async fn rejected_object_close_can_retry_but_read_only_close_cannot_repeat_the_effect()
+-> Result<(), ExchangeError> {
+    use crate::choreofs::{ChoreoFsObject, ChoreoFsObjectSet, FdSpec, ObjectId};
+    let path = b"service/review";
+    let open = |rights: &[u8], body: &mut Vec<u8>| {
+        body.extend_from_slice(&[
+            0x41,
+            3,
+            0x41,
+            0,
+            0x41,
+            32,
+            0x41,
+            path.len() as u8,
+            0x41,
+            0,
+            0x42,
+        ]);
+        body.extend_from_slice(rights);
+        body.extend_from_slice(&[0x42, 0, 0x41, 0, 0x41, 0, 0x10, 0, 0x1a]);
+    };
+    let write = [0x41, 4, 0x41, 0xc0, 0, 0x41, 1, 0x41, 4, 0x10, 1, 0x1a];
+    let close = [0x41, 4, 0x10, 2];
+    // The guest itself requires the first close to return EINVAL, the retry to
+    // succeed, and the read-only reopen/close to succeed. A fabricated exit is
+    // insufficient: every import must finish before proc_exit is reached.
+    let mut body = vec![0];
+    open(&[0xc0, 0], &mut body);
+    body.extend_from_slice(&write);
+    body.extend_from_slice(&close);
+    body.extend_from_slice(&[0x41, 28, 0x47, 0x04, 0x40, 0, 0x0b]);
+    body.extend_from_slice(&write);
+    body.extend_from_slice(&close);
+    body.extend_from_slice(&[0x04, 0x40, 0, 0x0b]);
+    open(&[2], &mut body);
+    body.extend_from_slice(&close);
+    body.extend_from_slice(&[0x10, 3, 0x0b]);
+    let module = file_module(path, &body);
+    let mut memory = vec![0; crate::GUEST_MEMORY_PAGE_SIZE];
+    let protocol = g::seq(
+        g::seq(
+            g::send::<2, 1, protocol::PathOpenReqMsg>(),
+            g::send::<1, 2, protocol::PathOpenRetMsg>(),
+        ),
+        g::seq(
+            g::seq(
+                g::seq(
+                    g::send::<2, 1, protocol::FdWriteObjectReqMsg>(),
+                    g::send::<1, 2, protocol::FdWriteObjectRetMsg>(),
+                ),
+                g::seq(
+                    g::send::<2, 1, protocol::FdCloseObjectReqMsg>(),
+                    g::send::<1, 2, protocol::FdCloseRejectedRetMsg>(),
+                ),
+            ),
+            g::seq(
+                g::seq(
+                    g::seq(
+                        g::send::<2, 1, protocol::FdWriteObjectReqMsg>(),
+                        g::send::<1, 2, protocol::FdWriteObjectRetMsg>(),
+                    ),
+                    g::seq(
+                        g::send::<2, 1, protocol::FdCloseObjectReqMsg>(),
+                        g::send::<1, 2, protocol::FdCloseObjectRetMsg>(),
+                    ),
+                ),
+                g::seq(
+                    g::seq(
+                        g::send::<2, 1, protocol::PathOpenReqMsg>(),
+                        g::send::<1, 2, protocol::PathOpenRetMsg>(),
+                    ),
+                    g::seq(
+                        g::send::<2, 1, protocol::FdCloseReqMsg>(),
+                        g::send::<1, 2, protocol::FdCloseRetMsg>(),
+                    ),
+                ),
+            ),
+        ),
+    );
+    let protocol = g::par(protocol, g::send::<0, 1, g::Msg<233, u32>>());
+    let p: RoleProgram<0> = project(&protocol);
+    let q: RoleProgram<1> = project(&protocol);
+    let f: RoleProgram<2> = project(&protocol);
+    let queue = TransportQueue::new();
+    let mut slab = vec![0; 1024 * 1024];
+    let mut kit = SessionKitStorage::uninit();
+    let rv = kit.init().rendezvous(&mut slab, &queue).unwrap();
+    let mut root = rv.enter(SessionId::new(48), &p).unwrap();
+    let mut owner = rv.enter(SessionId::new(48), &q).unwrap();
+    let file = rv.enter(SessionId::new(48), &f).unwrap();
+    root.send::<g::Msg<233, u32>>(&42).await?;
+    let [mut io, mut control] = owner.par()?;
+    assert_eq!(control.recv::<g::Msg<233, u32>>().await?, 42);
+    let object = ChoreoFsObject::read_write(
+        path,
+        ObjectId(1),
+        FdSpec::new(4, 66, 0),
+        b"result",
+        protocol::FdBinding {
+            read: Some(protocol::FdReadRow::Base),
+            write: Some(protocol::FdWriteRow::Object),
+            readdir: None,
+        },
+    );
+    let objects = ChoreoFsObjectSet::new([object]);
+    let fs = objects.choreofs();
+    let files = ChoreoFsFiles::new(root).file(object, file)?;
+    let mut storage = Box::new(HibanaWasiGuestStorage::uninit());
+    let guest = storage.init(&module, GuestMemory::new(&mut memory), files)?;
+    let mut actual_effects = Vec::new();
+    async {
+        async {
+            let (exit, _) = guest.run().await?;
+            assert_eq!(exit.status(), 0);
+        };
+        async {
+            let open = fs
+                .path_open(io.recv::<protocol::PathOpenReqMsg>().await?)
+                .opened_ret();
+            assert_eq!(open.0.errno(), 0);
+            io.send::<protocol::PathOpenRetMsg>(&open).await?;
+            let write = fs.fd_write(io.recv::<protocol::FdWriteObjectReqMsg>().await?);
+            assert_eq!(write.bytes(), b"payload");
+            let written = write.written();
+            io.send::<protocol::FdWriteObjectRetMsg>(&written).await?;
+            let close = fs.fd_close(io.recv::<protocol::FdCloseObjectReqMsg>().await?);
+            assert_eq!(close.0.errno(), 0);
+            io.send::<protocol::FdCloseRejectedRetMsg>(&protocol::FdCloseRejectedRet::new(4, 28)?)
+                .await?;
+
+            let write = fs.fd_write(io.recv::<protocol::FdWriteObjectReqMsg>().await?);
+            actual_effects.push(write.bytes().to_vec());
+            let written = write.written();
+            io.send::<protocol::FdWriteObjectRetMsg>(&written).await?;
+            let close = fs.fd_close(io.recv::<protocol::FdCloseObjectReqMsg>().await?);
+            io.send::<protocol::FdCloseObjectRetMsg>(&close).await?;
+
+            let open = fs
+                .path_open(io.recv::<protocol::PathOpenReqMsg>().await?)
+                .opened_ret();
+            assert_eq!(open.0.errno(), 0);
+            io.send::<protocol::PathOpenRetMsg>(&open).await?;
+            let close = fs.fd_close(io.recv::<protocol::FdCloseReqMsg>().await?);
+            io.send::<protocol::FdCloseRetMsg>(&close).await?;
+        };
+        Ok(())
+    }
+    .await?;
+    assert_eq!(actual_effects, [b"payload".to_vec()]);
+    assert_eq!(guest.machine.bindings.binding(4), None);
     Ok(())
 }
 
@@ -552,7 +711,7 @@ async fn a_mounted_file_without_the_global_close_cannot_emit_an_effect_request()
         };
         async {
             let request = owner.recv::<protocol::FdCloseReqMsg>().await?;
-            assert_eq!(protocol::FdCloseReq::request(&request).0.fd(), 3);
+            assert_eq!(protocol::FdCloseReq::request(&request).fd(), 3);
             owner
                 .send::<protocol::FdCloseRetMsg>(&protocol::FdClosedRet(protocol::FdClosed::new(3)))
                 .await?;

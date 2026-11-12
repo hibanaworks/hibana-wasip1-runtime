@@ -245,6 +245,7 @@ pub enum WasiImport {
     FdFdstatGet,
     PathFilestatGet,
     FdClose,
+    FdCloseObject,
     ClockResGet,
     ClockTimeGet,
     PollOneoff,
@@ -269,6 +270,7 @@ impl WasiImport {
             protocol::LABEL_WASI_FD_FDSTAT_GET => Some(Self::FdFdstatGet),
             protocol::LABEL_WASI_PATH_FILESTAT_GET => Some(Self::PathFilestatGet),
             protocol::LABEL_WASI_FD_CLOSE => Some(Self::FdClose),
+            protocol::LABEL_WASI_FD_CLOSE_OBJECT => Some(Self::FdCloseObject),
             protocol::LABEL_WASI_CLOCK_RES_GET => Some(Self::ClockResGet),
             protocol::LABEL_WASI_CLOCK_TIME_GET => Some(Self::ClockTimeGet),
             protocol::LABEL_WASI_POLL_ONEOFF => Some(Self::PollOneoff),
@@ -295,6 +297,7 @@ pub(crate) enum WasiImportRequest<'a> {
     FdFdstatGet(protocol::FdFdstatGetReq),
     PathFilestatGet(protocol::PathFilestatGetReq),
     FdClose(protocol::FdCloseReq),
+    FdCloseObject(protocol::FdCloseObjectReq),
     ClockResGet(protocol::ClockResGetReq),
     ClockTimeGet(protocol::ClockTimeGetReq),
     PollOneoff(protocol::PollOneoffReq<'a>),
@@ -318,6 +321,7 @@ pub(crate) enum WasiImportCompletion<'a> {
     FdFdstatGet(protocol::FdStatRet),
     PathFilestatGet(protocol::PathFilestatRet),
     FdClose(protocol::FdClosedRet),
+    FdCloseObject(protocol::FdClosedRet),
     ClockResGet(protocol::ClockResolutionRet),
     ClockTimeGet(protocol::ClockTimeRet),
     PollOneoff(protocol::PollReadyRet<'a>),
@@ -342,6 +346,7 @@ impl WasiImportCompletion<'_> {
             Self::FdFdstatGet(_) => WasiImport::FdFdstatGet,
             Self::PathFilestatGet(_) => WasiImport::PathFilestatGet,
             Self::FdClose(_) => WasiImport::FdClose,
+            Self::FdCloseObject(_) => WasiImport::FdCloseObject,
             Self::ClockResGet(_) => WasiImport::ClockResGet,
             Self::ClockTimeGet(_) => WasiImport::ClockTimeGet,
             Self::PollOneoff(_) => WasiImport::PollOneoff,
@@ -371,7 +376,10 @@ fn call_import(call: &Call, bindings: &FdBindingTable) -> Result<WasiImport, Exc
         Call::EnvironGet(_) => WasiImport::EnvironGet,
         Call::FdFdstatGet(_) => WasiImport::FdFdstatGet,
         Call::PathFilestatGet(_) => WasiImport::PathFilestatGet,
-        Call::FdClose(_) => WasiImport::FdClose,
+        Call::FdClose(call) => match bindings.bound_write_row(call.fd()) {
+            Some(FdWriteRow::Object) => WasiImport::FdCloseObject,
+            _ => WasiImport::FdClose,
+        },
         Call::ClockResGet(_) => WasiImport::ClockResGet,
         Call::ClockTimeGet(_) => WasiImport::ClockTimeGet,
         Call::PollOneoff(_) => WasiImport::PollOneoff,
@@ -451,8 +459,11 @@ fn complete_call(
         (Call::PathFilestatGet(call), WasiImportCompletion::PathFilestatGet(stat)) => {
             call.complete(guest, wasm_file_stat(stat.0), stat.0.errno() as u32)?;
         }
-        (Call::FdClose(call), WasiImportCompletion::FdClose(closed)) => {
-            expect_fd(WasiImport::FdClose, call.fd(), closed.0.fd())?;
+        (
+            Call::FdClose(call),
+            WasiImportCompletion::FdClose(closed) | WasiImportCompletion::FdCloseObject(closed),
+        ) => {
+            expect_fd(pending, call.fd(), closed.0.fd())?;
             let fd = call.fd();
             call.complete(guest, closed.0.errno() as u32)?;
             if closed.0.errno() == 0 {
@@ -565,9 +576,12 @@ fn lower_request<'a>(
                 call.path_bytes(guest)?.as_bytes(),
             )?),
         ),
-        Call::FdClose(call) => {
-            WasiImportRequest::FdClose(protocol::FdCloseReq(FdRequest::new(call.fd())))
-        }
+        Call::FdClose(call) => match bindings.bound_write_row(call.fd()) {
+            Some(FdWriteRow::Object) => WasiImportRequest::FdCloseObject(
+                protocol::FdCloseObjectReq(FdRequest::new(call.fd())),
+            ),
+            _ => WasiImportRequest::FdClose(protocol::FdCloseReq(FdRequest::new(call.fd()))),
+        },
         Call::ClockResGet(call) => WasiImportRequest::ClockResGet(protocol::ClockResGetReq(
             ClockResGet::new(clock_id_u8(call.clock_id())?),
         )),

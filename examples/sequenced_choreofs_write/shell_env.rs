@@ -282,11 +282,11 @@ impl ShellEnv {
         protocol::FdStatRet(FdStat::new(fd, rights))
     }
 
-    pub fn close_fd(
+    pub fn close_fd<P: ChoreoFsRequest<Request = protocol::FdRequest>>(
         &mut self,
-        received: ReceivedPayload<'_, protocol::FdCloseReq>,
+        received: ReceivedPayload<'_, P>,
     ) -> protocol::FdClosedRet {
-        let request = protocol::FdCloseReq::request(&received).0;
+        let request = P::request(&received);
         let fd = request.fd();
         if !self.entries.iter().any(|entry| entry.fd == fd) {
             return protocol::FdClosedRet(FdClosed::new_with_errno(fd, ERRNO_BADF));

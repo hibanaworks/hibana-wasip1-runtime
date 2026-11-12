@@ -792,9 +792,9 @@ impl<'a> ChoreoFs<'a> {
     /// Execute the received `FdCloseReq` request against these object facts.
     pub fn fd_close<P>(&self, received: ReceivedPayload<'_, P>) -> protocol::FdClosedRet
     where
-        P: ChoreoFsRequest<Request = protocol::FdCloseReq>,
+        P: ChoreoFsRequest<Request = protocol::FdRequest>,
     {
-        self.close_object(P::request(&received).0)
+        self.close_object(P::request(&received))
     }
 
     fn close_object(&self, request: protocol::FdRequest) -> protocol::FdClosedRet {

@@ -136,9 +136,15 @@ fn sequenced_choreofs_write_choreography() -> impl hibana::runtime::program::Pro
         )
     };
     let fd_close = || {
-        g::seq(
-            g::send::<SHELL_IO_ROLE, SHELL_ENV_ROLE, protocol::FdCloseReqMsg>(),
-            g::send::<SHELL_ENV_ROLE, SHELL_IO_ROLE, protocol::FdCloseRetMsg>(),
+        g::route(
+            g::seq(
+                g::send::<SHELL_IO_ROLE, SHELL_ENV_ROLE, protocol::FdCloseReqMsg>(),
+                g::send::<SHELL_ENV_ROLE, SHELL_IO_ROLE, protocol::FdCloseRetMsg>(),
+            ),
+            g::seq(
+                g::send::<SHELL_IO_ROLE, SHELL_ENV_ROLE, protocol::FdCloseObjectReqMsg>(),
+                g::send::<SHELL_ENV_ROLE, SHELL_IO_ROLE, protocol::FdCloseObjectRetMsg>(),
+            ),
         )
     };
 
@@ -321,6 +327,13 @@ async fn run_shell_env<'r>(
                     .send::<protocol::FdCloseRetMsg>(&response)
                     .await?;
             }
+            WasiImport::FdCloseObject => {
+                let observed = branch.recv::<protocol::FdCloseObjectReqMsg>().await?;
+                let response = shell_env.close_fd(observed);
+                shell_env_endpoint
+                    .send::<protocol::FdCloseObjectRetMsg>(&response)
+                    .await?;
+            }
             WasiImport::FdPrestatGet => {
                 let observed = branch.recv::<protocol::FdPrestatGetReqMsg>().await?;
                 let response = shell_env.prestat_fd(observed.0);
@@ -411,10 +424,12 @@ async fn run_shell_env<'r>(
                 shell_env_endpoint
                     .send::<protocol::FdWriteRetMsg>(&response)
                     .await?;
-                let observed = shell_env_endpoint.recv::<protocol::FdCloseReqMsg>().await?;
+                let observed = shell_env_endpoint
+                    .recv::<protocol::FdCloseObjectReqMsg>()
+                    .await?;
                 let response = shell_env.close_fd(observed);
                 shell_env_endpoint
-                    .send::<protocol::FdCloseRetMsg>(&response)
+                    .send::<protocol::FdCloseObjectRetMsg>(&response)
                     .await?;
             }
             import => {

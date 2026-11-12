@@ -219,6 +219,10 @@ pub struct FdPrestatDirNameReq(pub FdPrestatDirName);
 pub struct FdFilestatGetReq(pub FdRequest);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FdCloseReq(pub FdRequest);
+/// Close of a descriptor opened with the object-write binding. The operation's
+/// global owns this commit; a read-only close uses the ordinary close row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FdCloseObjectReq(pub FdRequest);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClockResGetReq(pub ClockResGet);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,6 +265,50 @@ pub struct FdFilestatRet(pub FileStat);
 pub struct PathFilestatRet(pub FileStat);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FdClosedRet(pub FdClosed);
+/// A rejected object close carries a nonzero errno. Its distinct message lets
+/// the global retain a retry path without permitting another completed effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FdCloseRejectedRet {
+    fd: u8,
+    errno: core::num::NonZeroU16,
+}
+impl FdCloseRejectedRet {
+    pub const fn new(fd: u8, errno: u16) -> Result<Self, CodecError> {
+        match core::num::NonZeroU16::new(errno) {
+            Some(errno) => Ok(Self { fd, errno }),
+            None => Err(CodecError::Malformed),
+        }
+    }
+    pub const fn completion(self) -> FdClosedRet {
+        FdClosedRet(FdClosed::new_with_errno(self.fd, self.errno.get()))
+    }
+}
+impl WireEncode for FdCloseRejectedRet {
+    fn encode_into(&self, out: &mut [u8]) -> Result<usize, CodecError> {
+        self.completion().encode_into(out)
+    }
+}
+impl WirePayload for FdCloseRejectedRet {
+    const SCHEMA_ID: u32 = schema::FD_CLOSE_REJECTED;
+    type Decoded<'a> = Self;
+    fn validate_payload(input: Payload<'_>) -> Result<(), CodecError> {
+        let closed = FdClosed::decode_payload_bytes(input.as_bytes())?;
+        Self::new(closed.fd(), closed.errno()).map(drop)
+    }
+    fn decode_validated_payload<'a>(input: ReceivedPayload<'a, Self>) -> Self {
+        let closed =
+            FdClosed::decode_payload_bytes(input.as_bytes()).expect("validated close error");
+        Self::new(closed.fd(), closed.errno()).expect("validated nonzero errno")
+    }
+}
+#[cfg(test)]
+impl TestWireDecode for FdCloseRejectedRet {
+    fn decode_bytes(bytes: &[u8]) -> Result<Self, CodecError> {
+        let closed = FdClosed::decode_payload_bytes(bytes)?;
+        Self::new(closed.fd(), closed.errno())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClockResolutionRet(pub ClockResolution);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,7 +356,8 @@ wire_payload!(
     request,
     schema::FD_FILESTAT_GET
 );
-wire_payload!(FdCloseReq, FdRequest, request, schema::FD_CLOSE);
+wire_payload!(FdCloseReq, FdRequest, close, schema::FD_CLOSE);
+wire_payload!(FdCloseObjectReq, FdRequest, close, schema::FD_CLOSE_OBJECT);
 wire_payload!(ClockResGetReq, ClockResGet);
 wire_payload!(ClockTimeGetReq, ClockTimeGet);
 wire_payload!(RandomGetReq, RandomGet);
@@ -357,6 +406,9 @@ pub type FdFilestatGetReqMsg = Msg<LABEL_WASI_FD_FILESTAT_GET, FdFilestatGetReq>
 pub type FdFilestatGetRetMsg = Msg<LABEL_WASI_FD_FILESTAT_GET_RET, FdFilestatRet>;
 pub type FdCloseReqMsg = Msg<LABEL_WASI_FD_CLOSE, FdCloseReq>;
 pub type FdCloseRetMsg = Msg<LABEL_WASI_FD_CLOSE_RET, FdClosedRet>;
+pub type FdCloseObjectReqMsg = Msg<LABEL_WASI_FD_CLOSE_OBJECT, FdCloseObjectReq>;
+pub type FdCloseObjectRetMsg = Msg<LABEL_WASI_FD_CLOSE_OBJECT_RET, FdClosedRet>;
+pub type FdCloseRejectedRetMsg = Msg<LABEL_WASI_FD_CLOSE_REJECTED, FdCloseRejectedRet>;
 pub type ClockResGetReqMsg = Msg<LABEL_WASI_CLOCK_RES_GET, ClockResGetReq>;
 pub type ClockResGetRetMsg = Msg<LABEL_WASI_CLOCK_RES_GET_RET, ClockResolutionRet>;
 pub type ClockTimeGetReqMsg = Msg<LABEL_WASI_CLOCK_TIME_GET, ClockTimeGetReq>;
@@ -2218,6 +2270,22 @@ impl TypedWasiPayload for PathOpened {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_object_close_cannot_encode_or_decode_success() {
+        assert_eq!(FdCloseRejectedRet::new(4, 0), Err(CodecError::Malformed));
+        for errno in [1, 8, 28, u16::MAX] {
+            let rejected = FdCloseRejectedRet::new(4, errno).unwrap();
+            let mut bytes = [0; 3];
+            assert_eq!(rejected.encode_into(&mut bytes), Ok(3));
+            assert_eq!(decode::<FdCloseRejectedRet>(&bytes), Ok(rejected));
+            assert_eq!(rejected.completion().0, FdClosed::new_with_errno(4, errno));
+        }
+        for bytes in [&[4, 0, 0][..], &[4, 1], &[4, 0, 1, 0]] {
+            assert!(decode::<FdCloseRejectedRet>(bytes).is_err());
+            assert!(FdCloseRejectedRet::validate_payload(Payload::new(bytes)).is_err());
+        }
+    }
 
     fn decode<P: TestWireDecode>(bytes: &[u8]) -> Result<P, CodecError> {
         P::decode_bytes(bytes)

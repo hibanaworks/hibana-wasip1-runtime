@@ -23,6 +23,8 @@ mod schema {
         FD_READDIR = 5,
         FD_REQUEST = 6,
         FD_CLOSE = 39,
+        FD_CLOSE_OBJECT = 43,
+        FD_CLOSE_REJECTED = 44,
         FD_FILESTAT_GET = 40,
         FD_PRESTAT_GET = 41,
         FD_WRITE_OBJECT = 42,
@@ -72,6 +74,17 @@ macro_rules! wire_payload {
             fn request(input: &ReceivedPayload<'_, Self>) -> Self {
                 Self(<$payload as TypedWasiPayload>::decode_payload_bytes(input.as_bytes())
                     .expect("payload was validated"))
+            }
+        }
+    };
+    ($wrapper:ident, $payload:ty, close, $schema:expr) => {
+        wire_payload!(@impl $wrapper, $payload, $schema, ReceivedPayload<'a, Self>, input => input);
+        impl crate::choreofs::request::Sealed for $wrapper {}
+        impl crate::choreofs::ChoreoFsRequest for $wrapper {
+            type Request = FdRequest;
+            fn request(input: &ReceivedPayload<'_, Self>) -> Self::Request {
+                <$payload as TypedWasiPayload>::decode_payload_bytes(input.as_bytes())
+                    .expect("payload was validated")
             }
         }
     };
@@ -136,6 +149,9 @@ pub const LABEL_WASI_FD_FDSTAT_GET: u8 = 89;
 pub const LABEL_WASI_FD_FDSTAT_GET_RET: u8 = 90;
 pub const LABEL_WASI_FD_CLOSE: u8 = 91;
 pub const LABEL_WASI_FD_CLOSE_RET: u8 = 92;
+pub const LABEL_WASI_FD_CLOSE_OBJECT: u8 = 162;
+pub const LABEL_WASI_FD_CLOSE_OBJECT_RET: u8 = 163;
+pub const LABEL_WASI_FD_CLOSE_REJECTED: u8 = 164;
 pub const LABEL_WASI_CLOCK_TIME_GET: u8 = 93;
 pub const LABEL_WASI_CLOCK_TIME_GET_RET: u8 = 94;
 pub const LABEL_WASI_POLL_ONEOFF: u8 = 95;

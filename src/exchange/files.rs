@@ -348,6 +348,7 @@ mod sealed {
             WasiImportRequest::FdFilestatGet(r) => r.0.fd() == file.fd,
             WasiImportRequest::FdFdstatGet(r) => r.0.fd() == file.fd,
             WasiImportRequest::FdClose(r) => r.0.fd() == file.fd,
+            WasiImportRequest::FdCloseObject(r) => r.0.fd() == file.fd,
             _ => false,
         }
     }
@@ -460,6 +461,28 @@ async fn forward<const ROLE: u8>(
             endpoint.send::<protocol::FdCloseReqMsg>(&request).await?;
             let completion = endpoint.recv::<protocol::FdCloseRetMsg>().await?;
             pending.complete(WasiImportCompletion::FdClose(completion))?;
+        }
+        WasiImportRequest::FdCloseObject(request) => {
+            endpoint
+                .send::<protocol::FdCloseObjectReqMsg>(&request)
+                .await?;
+            let reply = endpoint.offer().await?;
+            let completion = match reply.label() {
+                protocol::LABEL_WASI_FD_CLOSE_OBJECT_RET => {
+                    reply.recv::<protocol::FdCloseObjectRetMsg>().await?
+                }
+                protocol::LABEL_WASI_FD_CLOSE_REJECTED => reply
+                    .recv::<protocol::FdCloseRejectedRetMsg>()
+                    .await?
+                    .completion(),
+                _ => {
+                    return Err(ExchangeError::CompletionMismatch {
+                        pending: WasiImport::FdCloseObject,
+                        completion: WasiImport::FdClose,
+                    });
+                }
+            };
+            pending.complete(WasiImportCompletion::FdCloseObject(completion))?;
         }
         WasiImportRequest::ClockResGet(request) => {
             endpoint
