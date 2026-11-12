@@ -463,9 +463,21 @@ async fn forward<const ROLE: u8>(
             pending.complete(WasiImportCompletion::FdClose(completion))?;
         }
         WasiImportRequest::FdCloseObject(request) => {
-            endpoint
+            if let Err(error) = endpoint
                 .send::<protocol::FdCloseObjectReqMsg>(&request)
-                .await?;
+                .await
+            {
+                if !error.is_unavailable() {
+                    return Err(error.into());
+                }
+                // Only a pre-admission refusal can complete locally, and it
+                // can only produce a failed WASI call. No successful reply,
+                // frame, progress or resource authority is fabricated.
+                pending.complete(WasiImportCompletion::FdCloseObject(protocol::FdClosedRet(
+                    protocol::FdClosed::new_with_errno(request.0.fd(), 2),
+                )))?;
+                return Ok(());
+            }
             let reply = endpoint.offer().await?;
             let completion = match reply.label() {
                 protocol::LABEL_WASI_FD_CLOSE_OBJECT_RET => {

@@ -675,6 +675,119 @@ fn failed_bound_guest_initialization_cannot_reinitialize_or_drop_unwritten_endpo
 
 #[hibana_runtime::main(Clock(0))]
 #[test]
+async fn completed_object_close_returns_access_error_without_replaying_or_faulting_the_guest()
+-> Result<(), ExchangeError> {
+    use crate::choreofs::{ChoreoFsObject, ChoreoFsObjectSet, FdSpec, ObjectId};
+    let path = b"service/review";
+    let open_call = [
+        0x41,
+        3,
+        0x41,
+        0,
+        0x41,
+        32,
+        0x41,
+        path.len() as u8,
+        0x41,
+        0,
+        0x42,
+        0xc0,
+        0,
+        0x42,
+        0,
+        0x41,
+        0,
+        0x41,
+        0,
+        0x10,
+        0,
+        0x1a,
+    ];
+    let mut body = vec![0];
+    body.extend_from_slice(&open_call);
+    body.extend_from_slice(&[0x41, 4, 0x10, 2, 0x04, 0x40, 0, 0x0b]);
+    body.extend_from_slice(&open_call);
+    body.extend_from_slice(&[0x41, 4, 0x10, 2, 0x41, 2, 0x47, 0x04, 0x40, 0, 0x0b]);
+    body.extend_from_slice(&[0x41, 3, 0x10, 2, 0x10, 3, 0x0b]);
+    let module = file_module(path, &body);
+    let mut memory = vec![0; crate::GUEST_MEMORY_PAGE_SIZE];
+    let open = || {
+        g::seq(
+            g::send::<2, 1, protocol::PathOpenReqMsg>(),
+            g::send::<1, 2, protocol::PathOpenRetMsg>(),
+        )
+    };
+    let protocol = g::seq(
+        open(),
+        g::seq(
+            g::seq(
+                g::send::<2, 1, protocol::FdCloseObjectReqMsg>(),
+                g::send::<1, 2, protocol::FdCloseObjectRetMsg>(),
+            ),
+            g::seq(
+                open(),
+                g::seq(
+                    g::send::<0, 1, protocol::FdCloseReqMsg>(),
+                    g::send::<1, 0, protocol::FdCloseRetMsg>(),
+                ),
+            ),
+        ),
+    );
+    let p: RoleProgram<0> = project(&protocol);
+    let q: RoleProgram<1> = project(&protocol);
+    let f: RoleProgram<2> = project(&protocol);
+    let queue = TransportQueue::new();
+    let mut slab = vec![0; 1024 * 1024];
+    let mut kit = SessionKitStorage::uninit();
+    let rv = kit.init().rendezvous(&mut slab, &queue).unwrap();
+    let root = rv.enter(SessionId::new(49), &p).unwrap();
+    let mut owner = rv.enter(SessionId::new(49), &q).unwrap();
+    let file = rv.enter(SessionId::new(49), &f).unwrap();
+    let object = ChoreoFsObject::writable(
+        path,
+        ObjectId(1),
+        FdSpec::new(4, 64, 0),
+        protocol::FdBinding::write(protocol::FdWriteRow::Object),
+    );
+    let objects = ChoreoFsObjectSet::new([object]);
+    let fs = objects.choreofs();
+    let files = ChoreoFsFiles::new(root).file(object, file)?;
+    let mut storage = Box::new(HibanaWasiGuestStorage::uninit());
+    let guest = storage.init(&module, GuestMemory::new(&mut memory), files)?;
+    let mut effects = 0;
+    async {
+        async {
+            let (exit, _) = guest.run().await?;
+            assert_eq!(exit.status(), 0);
+        };
+        async {
+            let opened = fs
+                .path_open(owner.recv::<protocol::PathOpenReqMsg>().await?)
+                .opened_ret();
+            owner.send::<protocol::PathOpenRetMsg>(&opened).await?;
+            let closed = fs.fd_close(owner.recv::<protocol::FdCloseObjectReqMsg>().await?);
+            effects += 1;
+            owner.send::<protocol::FdCloseObjectRetMsg>(&closed).await?;
+            let opened = fs
+                .path_open(owner.recv::<protocol::PathOpenReqMsg>().await?)
+                .opened_ret();
+            owner.send::<protocol::PathOpenRetMsg>(&opened).await?;
+            let close = owner.recv::<protocol::FdCloseReqMsg>().await?;
+            assert_eq!(protocol::FdCloseReq::request(&close).fd(), 3);
+            owner
+                .send::<protocol::FdCloseRetMsg>(&protocol::FdClosedRet(protocol::FdClosed::new(3)))
+                .await?;
+        };
+        Ok(())
+    }
+    .await?;
+    assert_eq!(effects, 1);
+    assert!(queue.is_drained());
+    Ok(())
+}
+
+#[hibana_runtime::main(Clock(0))]
+#[test]
 async fn a_mounted_file_without_the_global_close_cannot_emit_an_effect_request()
 -> Result<(), ExchangeError> {
     use crate::choreofs::{ChoreoFsObject, FdSpec, ObjectId};
@@ -723,5 +836,83 @@ async fn a_mounted_file_without_the_global_close_cannot_emit_an_effect_request()
         queue.is_drained(),
         "unadmitted file operation emitted a frame"
     );
+    Ok(())
+}
+
+#[hibana_runtime::main(Clock(0))]
+#[test]
+async fn a_wasi_request_cannot_wait_for_a_different_view_held_by_the_same_guest()
+-> Result<(), ExchangeError> {
+    use crate::choreofs::{ChoreoFsObject, FdSpec, ObjectId};
+    type Loan<'run> = g::Msg<230, Endpoint<'run, 1>>;
+    // The first operation is deliberately early. Its denial must let this
+    // same guest execute its required root operation and then retry the file.
+    let body = [
+        0, 0x41, 4, 0x10, 2, 0x41, 2, 0x47, 0x04, 0x40, 0, 0x0b, 0x41, 3, 0x10, 2, 0x04, 0x40, 0,
+        0x0b, 0x41, 4, 0x10, 2, 0x04, 0x40, 0, 0x0b, 0x41, 0, 0x10, 3, 0x0b,
+    ];
+    let module = file_module(b"service/review", &body);
+    let source = g::seq(
+        g::send::<2, 0, Loan>(),
+        g::seq(
+            g::seq(
+                g::send::<0, 2, protocol::FdCloseReqMsg>(),
+                g::send::<2, 0, protocol::FdCloseRetMsg>(),
+            ),
+            g::seq(
+                g::send::<1, 2, protocol::FdCloseObjectReqMsg>(),
+                g::send::<2, 1, protocol::FdCloseObjectRetMsg>(),
+            ),
+        ),
+    );
+    let root_program = project::<0>(&source);
+    let file_program = project::<1>(&source);
+    let owner_program = project::<2>(&source);
+    let queue = TransportQueue::new();
+    let mut slab = vec![0; 1024 * 1024];
+    let mut kit = SessionKitStorage::uninit();
+    let rv = kit.init().rendezvous(&mut slab, &queue).unwrap();
+    let session = SessionId::new(50);
+    let mut owner = rv.enter(session, &owner_program).unwrap();
+    let file = rv.enter(session, &file_program).unwrap();
+    let mut root = rv.enter(session, &root_program).unwrap();
+    owner.send::<Loan>(file).await?;
+    let file = root.recv::<Loan>().await?;
+    let object = ChoreoFsObject::writable(
+        b"service/review",
+        ObjectId(1),
+        FdSpec::new(4, 64, 0),
+        protocol::FdBinding::write(protocol::FdWriteRow::Object),
+    );
+    let files = ChoreoFsFiles::new(root).file(object, file)?;
+    let mut memory = vec![0; crate::GUEST_MEMORY_PAGE_SIZE];
+    let mut storage = Box::new(HibanaWasiGuestStorage::uninit());
+    let guest = storage.init(&module, GuestMemory::new(&mut memory), files)?;
+    let mut effects = 0;
+    async {
+        async {
+            let (exit, _) = guest.run().await?;
+            assert_eq!(exit.status(), 0);
+        };
+        async {
+            let request = owner.recv::<protocol::FdCloseReqMsg>().await?;
+            assert_eq!(protocol::FdCloseReq::request(&request).fd(), 3);
+            owner
+                .send::<protocol::FdCloseRetMsg>(&protocol::FdClosedRet(protocol::FdClosed::new(3)))
+                .await?;
+            let request = owner.recv::<protocol::FdCloseObjectReqMsg>().await?;
+            assert_eq!(protocol::FdCloseObjectReq::request(&request).fd(), 4);
+            effects += 1;
+            owner
+                .send::<protocol::FdCloseObjectRetMsg>(&protocol::FdClosedRet(
+                    protocol::FdClosed::new(4),
+                ))
+                .await?;
+        };
+        Ok(())
+    }
+    .await?;
+    assert_eq!(effects, 1);
+    assert!(queue.is_drained());
     Ok(())
 }

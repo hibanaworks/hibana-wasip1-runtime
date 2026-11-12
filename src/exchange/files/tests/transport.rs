@@ -5,13 +5,16 @@ use core::{
 };
 use hibana::runtime::{
     ids::SessionId,
-    transport::{FrameHeader, Outgoing, PortOpen, ReceivedFrame, Transport, TransportError},
+    transport::{
+        EndpointBinding, FrameHeader, Outgoing, PortOpen, ReceivedFrame, Transport, TransportError,
+    },
     wire::Payload,
 };
 use std::{collections::VecDeque, vec::Vec};
 
 pub(super) struct TransportQueue {
     state: Cell<Queues>,
+    file_binding: EndpointBinding,
 }
 #[derive(Default)]
 struct Queues {
@@ -36,6 +39,9 @@ impl TransportQueue {
     pub(super) fn new() -> Self {
         Self {
             state: Cell::new(Queues::default()),
+            // SAFETY: this fixture owns one fresh physical file right. Every
+            // runtime in the fixture borrows this same role-1 binding.
+            file_binding: unsafe { EndpointBinding::new() },
         }
     }
 
@@ -47,6 +53,9 @@ impl TransportQueue {
     }
 }
 impl Transport for &TransportQueue {
+    fn initial_endpoint_binding(&self, _: SessionId, role: u8) -> Option<&EndpointBinding> {
+        (role == 1).then_some(&self.file_binding)
+    }
     type Tx<'a>
         = Tx
     where
