@@ -2,3 +2,6 @@
 /AGENTS.md
 guest/*/target/
 examples/*/guest/target/
+
+# Local verification records and profiler data.
+/output/

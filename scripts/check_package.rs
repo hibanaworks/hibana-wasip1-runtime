@@ -1,4 +1,4 @@
-//! Verify the Cargo archive against the same immutable core as this checkout.
+//! Verify the Cargo archive against this checkout's current canonical core.
 #![forbid(long_running_const_eval)]
 mod check_common;
 use check_common::{Result, fresh, run};
@@ -9,6 +9,11 @@ use std::{
 };
 
 fn check(root: &Path, target: &Path, evidence: &Path) -> Result<()> {
+    let core = root
+        .parent()
+        .ok_or("missing sibling workspace")?
+        .join("hibana")
+        .canonicalize()?;
     let identity = run(
         Command::new("cargo")
             .args(["+stable", "pkgid", "--offline", "--locked", "-p", "hibana"])
@@ -16,30 +21,46 @@ fn check(root: &Path, target: &Path, evidence: &Path) -> Result<()> {
         &evidence.join("core-source.log"),
     )?;
     let source = identity.trim();
-    let git = source
-        .strip_prefix("git+")
-        .ok_or("package gate requires the checkout's pinned Git core")?;
-    let (repository, revision) = git
-        .split_once("?rev=")
-        .ok_or("core must use an immutable rev")?;
-    let (revision, _) = revision
-        .split_once('#')
-        .ok_or("incomplete resolved core identity")?;
-    if !repository.starts_with("https://")
-        || !repository.is_ascii()
-        || repository
-            .chars()
-            .any(|c| c.is_ascii_whitespace() || matches!(c, '"' | '\\'))
-        || revision.len() != 40
-        || !revision.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err("core identity must contain an HTTPS repository and a full commit hash".into());
+    let canonical_identity = run(
+        Command::new("cargo")
+            .args([
+                "+stable",
+                "pkgid",
+                "--offline",
+                "--locked",
+                "--manifest-path",
+            ])
+            .arg(core.join("Cargo.toml"))
+            .current_dir(root),
+        &evidence.join("canonical-core-source.log"),
+    )?;
+    if canonical_identity.trim() != source {
+        return Err("package gate must use the current canonical sibling core".into());
     }
-    let git_config = format!("patch.crates-io.hibana.git=\"{repository}\"");
-    let rev_config = format!("patch.crates-io.hibana.rev=\"{revision}\"");
+    run(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&core),
+        &evidence.join("core-git-base.txt"),
+    )?;
+    run(
+        Command::new("git")
+            .args(["diff", "--binary", "HEAD"])
+            .current_dir(&core),
+        &evidence.join("core-source.patch"),
+    )?;
+    let before = core_inputs(&core, &evidence.join("core-source-before.sha256"))?;
+    let path = core.to_str().ok_or("core path is not UTF-8")?;
+    if path.chars().any(char::is_control) {
+        return Err("core path contains control characters".into());
+    }
+    let quoted = path.replace('\\', "\\\\").replace('"', "\\\"");
+    // Cargo removes path dependencies from the publishable manifest. Its archive
+    // verification must still compile the same source, rather than a registry copy.
+    let config = format!("patch.crates-io.hibana.path=\"{quoted}\"");
     fs::write(
         evidence.join("core-patch.toml"),
-        format!("[patch.crates-io.hibana]\ngit = \"{repository}\"\nrev = \"{revision}\"\n"),
+        format!("[patch.crates-io.hibana]\npath = \"{quoted}\"\n"),
     )?;
     run(
         Command::new("cargo")
@@ -49,9 +70,7 @@ fn check(root: &Path, target: &Path, evidence: &Path) -> Result<()> {
                 "--locked",
                 "--allow-dirty",
                 "--config",
-                &git_config,
-                "--config",
-                &rev_config,
+                &config,
             ])
             .current_dir(root)
             .env("CARGO_BUILD_JOBS", "1")
@@ -87,16 +106,35 @@ fn check(root: &Path, target: &Path, evidence: &Path) -> Result<()> {
                 "--manifest-path",
             ])
             .arg(&manifest)
-            .args(["--config", &git_config, "--config", &rev_config])
+            .args(["--config", &config])
             .current_dir(root),
         &evidence.join("packaged-core-source.log"),
     )?;
     if packaged_identity.trim() != source {
-        return Err("packaged source selected a different Hibana revision".into());
+        return Err("packaged source selected a different Hibana source".into());
+    }
+    if core_inputs(&core, &evidence.join("core-source-after.sha256"))? != before {
+        return Err("core source changed during package verification".into());
     }
     fs::copy(manifest, evidence.join("packaged-Cargo.toml"))?;
     println!("Cargo archive verified with the checkout's core: {source}");
     Ok(())
+}
+
+fn core_inputs(core: &Path, log: &Path) -> Result<String> {
+    run(
+        Command::new("bash")
+            .args([
+                "-euo",
+                "pipefail",
+                "-c",
+                "source \"$1\"; hibana_protocol_population_inputs \"$2\"",
+                "package-source",
+            ])
+            .arg(core.join(".github/scripts/lib/protocol_model_inputs.sh"))
+            .arg(core),
+        log,
+    )
 }
 
 fn main() -> Result<()> {

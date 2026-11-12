@@ -20,6 +20,9 @@ use crate::{
 };
 use hibana::runtime::wire::CodecError;
 
+mod files;
+pub use files::{FileBoundary, FileReply};
+
 const FD_READ_RIGHT: u64 = 1 << 1;
 const FD_WRITE_RIGHT: u64 = 1 << 6;
 const FD_READDIR_RIGHT: u64 = 1 << 14;
@@ -113,6 +116,7 @@ impl FdBindingTable {
 
 #[derive(Debug)]
 pub enum ExchangeError {
+    Endpoint(hibana::EndpointError),
     Codec(CodecError),
     Wasm(WasmError),
     FdBindingCapacity(FdBindingCapacityError),
@@ -127,6 +131,12 @@ pub enum ExchangeError {
         actual_fd: u8,
     },
     GuestStorageConsumed,
+}
+
+impl From<hibana::EndpointError> for ExchangeError {
+    fn from(error: hibana::EndpointError) -> Self {
+        Self::Endpoint(error)
+    }
 }
 
 impl From<CodecError> for ExchangeError {
@@ -285,18 +295,18 @@ pub struct WasiImportPending<'guest, 'module> {
     call: Call,
 }
 
-impl WasiImportPending<'_, '_> {
+impl<'guest, 'module> WasiImportPending<'guest, 'module> {
     pub fn request(&self) -> Result<WasiImportRequest<'_>, ExchangeError> {
         lower_request(&self.guest.guest, &self.call, &self.guest.bindings)
     }
 
-    pub fn complete(self, completion: WasiImportCompletion<'_>) -> Result<(), ExchangeError> {
-        complete_call(
-            self.call,
-            &mut self.guest.guest,
-            completion,
-            &mut self.guest.bindings,
-        )
+    pub fn complete(
+        self,
+        completion: WasiImportCompletion<'_>,
+    ) -> Result<&'guest mut HibanaWasiGuest<'module>, ExchangeError> {
+        let guest = self.guest;
+        complete_call(self.call, &mut guest.guest, completion, &mut guest.bindings)?;
+        Ok(guest)
     }
 }
 
@@ -305,7 +315,7 @@ pub struct WasiMemoryGrowPending<'guest, 'module> {
     pending: MemoryGrowPending,
 }
 
-impl WasiMemoryGrowPending<'_, '_> {
+impl<'guest, 'module> WasiMemoryGrowPending<'guest, 'module> {
     pub const fn request(&self) -> protocol::MemoryGrowReq {
         protocol::MemoryGrowReq(protocol::MemoryGrow::new(
             self.pending.previous_pages(),
@@ -314,10 +324,14 @@ impl WasiMemoryGrowPending<'_, '_> {
         ))
     }
 
-    pub fn complete(self, decision: protocol::MemoryGrowRet) -> Result<(), ExchangeError> {
+    pub fn complete(
+        self,
+        decision: protocol::MemoryGrowRet,
+    ) -> Result<&'guest mut HibanaWasiGuest<'module>, ExchangeError> {
+        let guest = self.guest;
         self.pending
-            .complete(&mut self.guest.guest, decision.0.granted())?;
-        Ok(())
+            .complete(&mut guest.guest, decision.0.granted())?;
+        Ok(guest)
     }
 }
 

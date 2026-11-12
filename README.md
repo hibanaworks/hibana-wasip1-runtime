@@ -1,5 +1,10 @@
 # hibana-wasip1-runtime
 
+Development checkpoint `progress-20261112` publishes work in progress, not a
+release or a complete-gate success. Its path dependency selects the canonical
+sibling Hibana checkout; use Hibana's same checkpoint tag to reproduce it.
+Ordinary CI runs on branch pushes and pull requests, not progress tags.
+
 `hibana-wasip1-runtime` is a Rust 2024, `#![no_std]`, bounded WASI Preview 1
 runtime boundary for Wasm guests that advance under Hibana choreography.
 
@@ -20,19 +25,17 @@ WASI P1 guest
 It depends on `hibana`; it does not define a second message system, a host
 policy layer, or a filesystem fallback.
 
-This checkout uses Hibana `0.10.0`, pinned to the Git revision in `Cargo.toml`.
+This development checkout uses Hibana `0.10.0` from the canonical sibling
+`../hibana`, including its current changes under validation.
 
-## Install
+## Development dependency
 
-```bash
-cargo add hibana-wasip1-runtime --git https://github.com/hibanaworks/hibana-wasip1-runtime --branch feature/endpoint-delegation
-```
-
-Or write the dependency explicitly:
+Keep this repository beside the current `hibana` checkout. Applications in the
+same workspace select this source directly:
 
 ```toml
 [dependencies]
-hibana-wasip1-runtime = { git = "https://github.com/hibanaworks/hibana-wasip1-runtime", branch = "feature/endpoint-delegation" }
+hibana-wasip1-runtime = { path = "../hibana-wasip1-runtime" }
 ```
 
 ## What This Crate Is
@@ -397,13 +400,14 @@ execution, worst-case stack usage, or whole-application resource fit.
 
 ## Build And Test
 
-Repository builds select one pinned Hibana `0.10.0` Git dependency. No sibling
-core checkout is needed. The proof gate uses Lean 4.30.0, selected by
+Repository builds select the current canonical `../hibana` source. Keep that
+source fixed while a gate runs. The proof gate uses Lean 4.30.0, selected by
 `proofs/lean-toolchain`.
 
-The package gate compiles the Cargo archive with that same Git revision and
-checks its resolved core identity. Publishing also requires Hibana's declared
-version to be available on crates.io.
+The package gate compiles the Cargo archive with that same core, records its
+Git base, dirty patch and input hashes, and checks its resolved identity and
+unchanged source. This is a development archive check. Publishing also requires
+Hibana's declared version to be available on crates.io.
 
 Run the full local gate:
 
