@@ -29,12 +29,7 @@ jobs:
           repository: hibanaworks/hibana
           ref: main
           path: hibana
-      - name: Select the current executor
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: hibanaworks/hibana-runtime
-          ref: 09a803afdfb45945febed46145a68ff92a03d9e4
-          path: hibana-runtime
+      - uses: ./hibana/.github/actions/checkout-runtime
       - name: Install release tools
         run: |
           sudo apt-get update
