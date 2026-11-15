@@ -130,6 +130,38 @@ pub enum Call {
     EnvironGet(EnvironGet),
 }
 
+impl Call {
+    /// Return an error for this exact, unadmitted import. This changes only
+    /// the guest ABI result; it cannot construct a protocol reply or bind an fd.
+    pub(crate) fn refuse(
+        self,
+        guest: &mut Guest<'_>,
+        errno: core::num::NonZeroU32,
+    ) -> Result<(), Error> {
+        let errno = errno.get();
+        match self {
+            Self::FdWrite(call) => call.complete(guest, 0, errno),
+            Self::FdRead(call) => call.complete(guest, &[], errno),
+            Self::FdFdstatGet(call) => call.complete(guest, FdStat::new(0, 0, 0, 0), errno),
+            Self::FdPrestatGet(call) => call.complete(guest, 0, errno),
+            Self::FdPrestatDirName(call) => call.complete(guest, &[], errno),
+            Self::FdFilestatGet(call) => call.complete(guest, FileStat::new(0, 0), errno),
+            Self::FdClose(call) => call.complete(guest, errno),
+            Self::ClockResGet(call) => call.complete(guest, 0, errno),
+            Self::ClockTimeGet(call) => call.complete(guest, 0, errno),
+            Self::PollOneoff(call) => guest.engine.finish_poll_oneoff(call.call, &[], errno),
+            Self::RandomGet(call) => call.complete(guest, &[], errno),
+            Self::FdReaddir(call) => call.complete(guest, &[], errno),
+            Self::PathOpen(call) => call.complete(guest, 0, errno),
+            Self::PathFilestatGet(call) => call.complete(guest, FileStat::new(0, 0), errno),
+            Self::ArgsSizesGet(call) => call.complete(guest, 0, 0, errno),
+            Self::ArgsGet(call) => call.complete(guest, &[], errno),
+            Self::EnvironSizesGet(call) => call.complete(guest, 0, 0, errno),
+            Self::EnvironGet(call) => call.complete(guest, &[], errno),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exit {
     status: u32,

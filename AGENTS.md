@@ -16,6 +16,21 @@ ownership may be returned, and only at the corresponding completed boundary.
 Business receive/effect/reply steps remain visible in their localsides. Generic
 Wasm ABI and file routing belong here and must not encode task phases.
 
+ChoreoFS presents the choreography's projected operations to an autonomous
+shell. It is not a host workflow that chooses the shell's next operation.
+A pre-admission Endpoint refusal must return a failed WASI call while retaining
+the same guest, bindings and protocol continuation for another legal attempt.
+Do not terminate the guest for that refusal, fabricate a successful reply or
+advance the choreography. Accepted-I/O and ownership-transfer failures remain
+terminal; a retry must never reissue an already accepted request.
+
+Do not turn an application's blocked loan schedule into a new host workflow
+adapter or another file policy. An agent's actual operation must determine its
+request; an advance grant must not choose that agent's reconsideration or
+finalization branch. Check wash's real capabilities before attributing such a
+failure to the shell. New ownership bindings need actual Wasm tests with both
+legal choices and cancellation, rather than only a buildable projected source.
+
 Keep no_std, no heap allocation and caller-owned placement. Verify the public
 boundary with real Wasm/Endpoint executions and compile-fail cases; check new
 library memory/placement boundaries with Miri. Safe ChoreoFix applications are

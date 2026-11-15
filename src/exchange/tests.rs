@@ -17,6 +17,7 @@ fn directory_child_rights_and_file_base_rights_are_distinct() {
     let dir = wasm_fd_stat(
         FdStat::new(3, MemRights::Read),
         Some(FdBinding::readdir(FdReaddirRow::Base)),
+        4,
     );
     assert_eq!(dir.filetype(), protocol::WASIP1_FILETYPE_DIRECTORY);
     assert_eq!(dir.rights_base(), 1 << 14);
@@ -25,7 +26,8 @@ fn directory_child_rights_and_file_base_rights_are_distinct() {
         (MemRights::Read, FdBinding::read(FdReadRow::Base), 2),
         (MemRights::Write, FdBinding::write(FdWriteRow::Object), 64),
     ] {
-        let file = wasm_fd_stat(FdStat::new(4, rights), Some(binding));
+        let file = wasm_fd_stat(FdStat::new(4, rights), Some(binding), 4);
+        assert_eq!(file.flags(), 4);
         assert_eq!(file.rights_base(), expected);
         assert_eq!(file.rights_inheriting(), 0);
     }
@@ -40,7 +42,7 @@ fn file_stat_cannot_report_rights_absent_from_the_open_binding() {
         (FdBinding::write(FdWriteRow::Object), 64),
         (FdBinding::none(), 0),
     ] {
-        assert_eq!(wasm_fd_stat(stat, Some(binding)).rights_base(), expected);
+        assert_eq!(wasm_fd_stat(stat, Some(binding), 0).rights_base(), expected);
     }
 }
 
@@ -79,16 +81,19 @@ fn every_u8_fd_has_one_direct_metadata_slot() {
     let read = FdBinding::read(FdReadRow::Base);
     let write = FdBinding::write(FdWriteRow::Base);
     for fd in 0..=u8::MAX {
-        bindings.bind_fd(fd, read);
+        bindings.bind_fd(fd, read, 4);
     }
     for fd in 0..=u8::MAX {
         assert_eq!(bindings.binding(fd), Some(read));
+        assert_eq!(bindings.flags(fd), 4);
     }
-    bindings.bind_fd(u8::MAX, write);
+    bindings.bind_fd(u8::MAX, write, 1);
     assert_eq!(bindings.binding(u8::MAX), Some(write));
+    assert_eq!(bindings.flags(u8::MAX), 1);
     assert_eq!(bindings.binding(0), Some(read));
     bindings.remove_fd(u8::MAX);
     assert_eq!(bindings.binding(u8::MAX), None);
+    assert_eq!(bindings.flags(u8::MAX), 0);
 }
 
 #[test]

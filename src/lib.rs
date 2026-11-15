@@ -17,6 +17,6 @@ pub use engine::wasm::{
     ImportPlanDiagnostics,
 };
 pub use exchange::{
-    ChoreoFsBindings, ChoreoFsFile, ChoreoFsFiles, HibanaWasiGuest, HibanaWasiGuestStorage,
-    WasiImport,
+    ChoreoFsBindings, ChoreoFsClose, ChoreoFsFile, ChoreoFsFiles, ChoreoFsRead, ChoreoFsWrite,
+    HibanaWasiGuest, HibanaWasiGuestStorage, WasiImport,
 };

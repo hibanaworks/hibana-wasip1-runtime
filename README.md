@@ -52,7 +52,7 @@ There is no public raw pending-call completion or closed-file mailbox API.
 
 ```rust,ignore
 let files = ChoreoFsFiles::new(process_io)
-    .file(review_object, review_endpoint)?;
+    .file(ChoreoFsFile::new(review_object, review_endpoint))?;
 let guest = storage.init(module, GuestMemory::new(memory), files)?;
 let (exit, files) = guest.run().await?;
 ```
@@ -68,6 +68,85 @@ process I/O use the root endpoint. The integration must put shared objects in
 the mounted files; declaring them private directory data is not certification
 of a shared-effect boundary.
 
+ChoreoFS exposes projected operations to the guest; it does not choose the
+guest's next command. The shell may attempt any supported file operation.
+When a declared request is unavailable before admission, the driver returns
+WASI `EACCES` without sending a reply, changing protocol progress or terminating
+the guest. An unbound read/write descriptor returns `EBADF`. The same guest
+and bindings remain usable for another operation or a later retry. Failures
+after I/O has been accepted remain terminal; they cannot safely be retried as
+though the original request had never happened.
+
+An incoming choreography message can itself be the file's readable value:
+
+```rust,ignore
+type Notice<'bytes> = hibana::g::Msg<28, &'bytes [u8]>;
+let mut bytes = [0; 512];
+let file = ChoreoFsFile::new(notice_object, notice_endpoint)
+    .read_as::<Notice>(&mut bytes);
+let files = ChoreoFsFiles::new(process_io).file(file)?;
+```
+
+Opening an incoming file with WASI `NONBLOCK` makes an empty read return
+`EAGAIN` rather than await a future message. The pending receive is cancelled
+without consuming that message or advancing progress; the same guest can retry
+or choose another object. Ordinary opens retain blocking reads. Open flags are
+fd data stored with the existing binding, reported by fdstat and removed on
+close; they grant no choreography operation. Reopening resets the flags.
+
+The first nonempty read receives the actual `Notice` on that Endpoint. Later
+chunks read its validated canonical bytes from the caller's buffer, followed
+by EOF. A successful reopen starts the next receive in the same continuation.
+This projection adds no `fd_read` request/reply pair, host command selection,
+permission table or business adapter. The bound object still declares its fd
+and descriptor data. An empty read consumes no message; a pre-admission refusal
+returns an error for that read. An oversized accepted message aborts the run
+without publishing a partial WASI reply. Owned Endpoint messages cannot be
+mapped to file bytes. Received branch knowledge remains with the guest actor
+and is available to that actor's other views through ordinary kernel progress.
+
+An ordinary outgoing message can likewise be projected from the file's close:
+
+```rust,ignore
+let mut arguments = [0; 512];
+let mut result = [0; 512];
+let file = ChoreoFsFile::new(operation_object, operation_endpoint)
+    .write_as::<Submit>(&mut arguments)
+    .read_as::<Reply>(&mut result);
+```
+
+The driver retains only bytes actually accepted by `fd_write`, with ordinary
+truncate, overwrite and append semantics. An object-close validates their
+canonical encoding and sends the declared `Submit` from the bound Endpoint.
+It adds no generic close request or application dispatch step. Invalid bytes
+return `EINVAL`; a send unavailable before admission returns `EACCES`, leaving
+the same guest able to edit the input or retry. A caller buffer that cannot
+retain the next write rejects it with `ENOSPC` before any write is sent.
+Read-only closes do not submit a message. As with Endpoint send, a successful
+close means transport acceptance; the actual effect and response are confirmed
+by the receiver and the subsequent result read. Owned Endpoints cannot be
+encoded as file bytes. Cancellation retains the original import and does not
+permit reissuing an accepted message.
+
+Several files can project different messages of the same Endpoint:
+
+```rust,ignore
+let files = ChoreoFsFiles::new(root).file(
+    ChoreoFsFile::new(first_object, endpoint)
+        .write_as::<First>(&mut first_input)
+        .read_as::<FirstReply>(&mut first_result)
+        .file(second_object)?
+        .write_as::<Second>(&mut second_input)
+        .read_as::<SecondReply>(&mut second_result),
+)?;
+```
+
+These files share the one owned Endpoint and its continuation. Each retains
+its own actual bytes and offsets. The shell chooses the file; the declared
+choreography decides whether that message is admitted. No additional view,
+current-operation table or application dispatch is needed. Duplicate paths and
+fd values are rejected across the whole filesystem before execution.
+
 `run()` retains the exact filesystem on cancellation. An interrupted import
 remains pending in the interpreter and cannot be supplied another completion,
 replayed or resumed with another run's filesystem. On successful exit, the
@@ -79,8 +158,10 @@ WASI protocol payloads and receiver-side ChoreoFS materializations. All are
 `no_std`; file storage grows with the declared bindings without heap allocation.
 
 Unsupported imports fail closed while the import plan is built. Known imports
-with wrong signatures fail before guest execution begins. Completion is internal to the bound driver: it consumes the
-original interpreter call only after the actual endpoint reply is received.
+with wrong signatures fail before guest execution begins. Completion stays inside
+the bound driver. Ordinary WASI rows require their actual Endpoint reply;
+message-backed reads require the receive, and message-backed closes require
+transport acceptance and any declared owned continuation.
 Every message payload has a stable Hibana `SCHEMA_ID`; malformed or
 non-canonical bytes are rejected before decode. Multi-region ABI writeback is
 prepared in full before publication, so an invalid later range cannot leave an
@@ -236,6 +317,14 @@ std::fs in the guest
   -> matching protocol::*RetMsg
 ```
 
+For a declared request rejected before admission, the guest receives WASI
+`EACCES` without sending a frame or advancing the protocol. Read/write on an
+fd without the corresponding binding returns `EBADF`. The same shell can
+choose another operation or retry after the required communication; a failed
+close does not remove its fd binding. Failures after admission, invalid replies
+and failed owned transfers still stop the run. The host does not choose the
+shell's next operation or manufacture successful protocol replies.
+
 Filesystem request messages yield a `ReceivedPayload` from `recv`. It can be
 used once and cannot be constructed from local bytes. Pass it directly to the
 matching ChoreoFS operation:
@@ -389,3 +478,7 @@ from actual Rust VM execution, plus 14 general path-rights theorems and 160
 actual ChoreoFS admission decisions. Lean covers all rights masks, including
 every 64-bit pattern, without a second solver model. [Proof scope](proofs/README.md) records the
 unmodeled boundaries and the exact axiom audit.
+
+The ordinary-message file projections are covered by real Wasm/Endpoint tests
+and strict-provenance Miri. The poll and rights theorems do not establish a
+refinement proof of the whole Rust filesystem driver or application effects.

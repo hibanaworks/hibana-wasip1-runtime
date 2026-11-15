@@ -22,7 +22,8 @@ use hibana::runtime::wire::CodecError;
 
 mod files;
 pub use files::{
-    ChoreoFsBindings, ChoreoFsFile, ChoreoFsFiles, HibanaWasiGuest, HibanaWasiGuestStorage,
+    ChoreoFsBindings, ChoreoFsClose, ChoreoFsFile, ChoreoFsFiles, ChoreoFsRead, ChoreoFsWrite,
+    HibanaWasiGuest, HibanaWasiGuestStorage,
 };
 
 const FD_READ_RIGHT: u64 = 1 << 1;
@@ -37,7 +38,7 @@ const UNSUPPORTED_WASIP1_CLOCK_ID_TOO_LARGE: u16 = 0x5103;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FdBindingTable {
-    entries: [Option<FdBinding>; FD_BINDING_CAPACITY],
+    entries: [Option<(FdBinding, u16)>; FD_BINDING_CAPACITY],
 }
 
 impl FdBindingTable {
@@ -46,14 +47,18 @@ impl FdBindingTable {
             entries: [None; FD_BINDING_CAPACITY],
         }
     }
-    pub fn bind_fd(&mut self, fd: u8, binding: FdBinding) {
-        self.entries[fd as usize] = Some(binding);
+    pub fn bind_fd(&mut self, fd: u8, binding: FdBinding, flags: u16) {
+        self.entries[fd as usize] = Some((binding, flags));
     }
     pub fn remove_fd(&mut self, fd: u8) {
         self.entries[fd as usize] = None;
     }
     pub fn binding(&self, fd: u8) -> Option<FdBinding> {
-        self.entries[fd as usize]
+        self.entries[fd as usize].map(|entry| entry.0)
+    }
+
+    pub fn flags(&self, fd: u8) -> u16 {
+        self.entries[fd as usize].map_or(0, |entry| entry.1)
     }
 
     pub fn bound_write_row(&self, fd: u8) -> Option<FdWriteRow> {
@@ -91,6 +96,10 @@ pub enum ExchangeError {
     },
     InvalidFilePath,
     ReservedFileDescriptor(u8),
+    IncomingMessageTooLarge {
+        capacity: usize,
+        received: usize,
+    },
 }
 
 impl From<hibana::EndpointError> for ExchangeError {
@@ -153,11 +162,10 @@ impl<'a> WasiMachine<'a> {
     ) -> Result<WasiBoundaryStep<'_, 'a>, ExchangeError> {
         let event = self.guest.resume(budget);
         match event? {
-            Event::Call(call) => {
-                let pending = WasiImportPending { call, guest: self };
-                pending.request()?;
-                Ok(WasiBoundaryStep::ImportPending(pending))
-            }
+            Event::Call(call) => Ok(WasiBoundaryStep::ImportPending(WasiImportPending {
+                call,
+                guest: self,
+            })),
             Event::MemoryGrowPending(pending) => {
                 Ok(WasiBoundaryStep::MemoryGrowPending(WasiMemoryGrowPending {
                     guest: self,
@@ -189,8 +197,27 @@ pub(crate) struct WasiImportPending<'guest, 'module> {
 }
 
 impl<'guest, 'module> WasiImportPending<'guest, 'module> {
+    fn fd_flags(&self, fd: u8) -> u16 {
+        self.guest.bindings.flags(fd)
+    }
+
     pub fn request(&self) -> Result<WasiImportRequest<'_>, ExchangeError> {
         lower_request(&self.guest.guest, &self.call, &self.guest.bindings)
+    }
+
+    pub fn refuse(self, error: ExchangeError) -> Result<(), ExchangeError> {
+        // Both cases fail before admission. Accepted I/O, malformed replies
+        // and failed ownership transfers must still stop the run.
+        let errno = match error {
+            ExchangeError::Endpoint(error) if error.is_unavailable() => 2, // EACCES
+            ExchangeError::UnboundFd(_) => 8,                              // EBADF
+            error => return Err(error),
+        };
+        self.call.refuse(
+            &mut self.guest.guest,
+            core::num::NonZeroU32::new(errno).unwrap(),
+        )?;
+        Ok(())
     }
 
     pub fn complete(
@@ -419,9 +446,10 @@ fn complete_call(
             call.complete(guest, done.0.as_bytes(), done.0.errno() as u32)?;
         }
         (Call::PathOpen(call), WasiImportCompletion::PathOpen(opened)) => {
+            let flags = call.fd_flags() as u16;
             call.complete(guest, opened.0.fd() as u32, opened.0.errno() as u32)?;
             if opened.0.errno() == 0 && !opened.0.binding().is_empty() {
-                bindings.bind_fd(opened.0.fd(), opened.0.binding());
+                bindings.bind_fd(opened.0.fd(), opened.0.binding(), flags);
             }
         }
         (Call::FdPrestatGet(call), WasiImportCompletion::FdPrestatGet(prestat)) => {
@@ -453,7 +481,11 @@ fn complete_call(
         }
         (Call::FdFdstatGet(call), WasiImportCompletion::FdFdstatGet(stat)) => {
             expect_fd(WasiImport::FdFdstatGet, call.fd(), stat.0.fd())?;
-            let descriptor_stat = wasm_fd_stat(stat.0, bindings.binding(call.fd()));
+            let descriptor_stat = wasm_fd_stat(
+                stat.0,
+                bindings.binding(call.fd()),
+                bindings.flags(call.fd()),
+            );
             call.complete(guest, descriptor_stat, stat.0.errno() as u32)?;
         }
         (Call::PathFilestatGet(call), WasiImportCompletion::PathFilestatGet(stat)) => {
@@ -684,14 +716,14 @@ fn split_environ<'a>(
     Ok(count)
 }
 
-fn wasm_fd_stat(stat: protocol::FdStat, binding: Option<FdBinding>) -> WasmFdStat {
+fn wasm_fd_stat(stat: protocol::FdStat, binding: Option<FdBinding>, flags: u16) -> WasmFdStat {
     if binding.is_some_and(|binding| binding.readdir.is_some()) {
         // A directory exposes child lookup, not byte reads/writes on itself.
         // Every child still needs its own material, binding, ledger and
         // choreography admission. No rights are installed on a child here.
         return WasmFdStat::new(
             protocol::WASIP1_FILETYPE_DIRECTORY,
-            0,
+            flags,
             FD_READDIR_RIGHT,
             FD_READ_RIGHT | FD_WRITE_RIGHT | FD_READDIR_RIGHT,
         );
@@ -715,7 +747,7 @@ fn wasm_fd_stat(stat: protocol::FdStat, binding: Option<FdBinding>) -> WasmFdSta
         }
         None => 0,
     };
-    WasmFdStat::new(0, 0, rights_base & bound_rights, 0)
+    WasmFdStat::new(0, flags, rights_base & bound_rights, 0)
 }
 
 fn wasm_file_stat(stat: protocol::FileStat) -> WasmFileStat {

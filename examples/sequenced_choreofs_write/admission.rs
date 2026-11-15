@@ -5,7 +5,7 @@ use hibana::{
     runtime::{SessionKitStorage, ids::SessionId, program::project, transport::EndpointBinding},
 };
 use hibana_wasip1_runtime::{
-    choreofs::{ChoreoFsObject, ChoreoFsObjectSet, ChoreoFsRequest, FdSpec, ObjectId},
+    choreofs::{ChoreoFsObject, ChoreoFsObjectSet, FdSpec, ObjectId},
     protocol::*,
 };
 use std::rc::Rc;

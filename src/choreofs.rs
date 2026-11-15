@@ -582,10 +582,7 @@ impl<'a> ChoreoFs<'a> {
         let Some(material) = self.materials.object(object) else {
             return ChoreoFsOpen::denied(open, Some(object), ERRNO_NOENT);
         };
-        if open.fd_flags() & !1 != 0
-            && !(open.fd_flags() == 4
-                && matches!(material.kind, ChoreoFsObjectMaterialKind::Readdir(_)))
-        {
+        if open.fd_flags() & !5 != 0 {
             return ChoreoFsOpen::denied(open, Some(object), 58); // NOTSUP
         }
         if open.open_flags() & 5 == 5 {
