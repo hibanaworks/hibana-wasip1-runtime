@@ -27,7 +27,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: hibanaworks/hibana
-          ref: fb7e1db2db6a98c0da9192c36d0d74d1938b7b0c
+          ref: main
           path: hibana
       - name: Select the current executor
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
