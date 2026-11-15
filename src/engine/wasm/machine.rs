@@ -229,7 +229,7 @@ const CORE_WASM_CONTROL_STACK_CAPACITY: usize = 512;
 const CORE_WASM_CONTROL_TARGET_CAPACITY: usize = 320;
 const CORE_WASM_CONTROL_TARGET_FRAME_NONE: u8 = u8::MAX;
 const CORE_WASM_BR_TABLE_CAPACITY: usize = 64;
-const CORE_WASM_TABLE_CAPACITY: usize = 128;
+const CORE_WASM_TABLE_CAPACITY: usize = 256;
 const CORE_WASM_MAX_ELEMENT_SEGMENTS: usize = 8;
 const CORE_WASM_DATA_COUNT_NONE: u8 = u8::MAX;
 const CORE_WASM_PAGE_SIZE: usize = 64 * 1024;
@@ -1302,8 +1302,10 @@ struct DataSegment<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ElementSegment {
-    functions: [u32; CORE_WASM_TABLE_CAPACITY],
+struct ElementSegment<'a> {
+    // Function indices are immutable, validated bytes in the borrowed module.
+    // Only the instantiated table needs mutable storage for all table slots.
+    functions: &'a [u8],
     function_count: usize,
 }
 
@@ -1475,7 +1477,7 @@ pub(super) struct Module<'a> {
     code_bodies: [Option<CodeBody<'a>>; CORE_WASM_MAX_FUNCTIONS],
     data_segments: [Option<DataSegment<'a>>; WASM_MAX_DATA_SEGMENTS],
     declared_data_count: u8,
-    element_segments: [Option<ElementSegment>; CORE_WASM_MAX_ELEMENT_SEGMENTS],
+    element_segments: [Option<ElementSegment<'a>>; CORE_WASM_MAX_ELEMENT_SEGMENTS],
     table_functions: [u32; CORE_WASM_TABLE_CAPACITY],
     element_active_mask: u8,
     table_min: usize,
@@ -2046,19 +2048,18 @@ impl<'a> Module<'a> {
     fn parse_core_funcidx_element_payload(
         &self,
         section: &mut Reader<'a>,
-    ) -> Result<ElementSegment, WasmError> {
+    ) -> Result<ElementSegment<'a>, WasmError> {
         let func_count = section.read_var_u32()? as usize;
         if func_count > CORE_WASM_TABLE_CAPACITY {
             return Err(unsupported!("core element segment too large"));
         }
-        let mut functions = [u32::MAX; CORE_WASM_TABLE_CAPACITY];
-        for slot in functions.iter_mut().take(func_count) {
+        let start = section.pos;
+        for _ in 0..func_count {
             let function_index = section.read_var_u32()?;
             self.core_func_type_index(function_index)?;
-            *slot = function_index;
         }
         Ok(ElementSegment {
-            functions,
+            functions: &section.bytes[start..section.pos],
             function_count: func_count,
         })
     }
@@ -2066,7 +2067,7 @@ impl<'a> Module<'a> {
     fn install_core_element_segment(
         &mut self,
         offset: usize,
-        segment: ElementSegment,
+        segment: ElementSegment<'a>,
     ) -> Result<(), WasmError> {
         let end = offset
             .checked_add(segment.function_count)
@@ -2074,14 +2075,14 @@ impl<'a> Module<'a> {
         if !self.table_present || end > self.table_min {
             return Err(invalid!("active element segment exceeds initial table"));
         }
-        for (dst, function_index) in self
+        let mut functions = Reader::new(segment.functions);
+        for dst in self
             .table_functions
             .iter_mut()
             .skip(offset)
             .take(segment.function_count)
-            .zip(segment.functions.iter().copied())
         {
-            *dst = function_index;
+            *dst = functions.read_var_u32()?;
         }
         Ok(())
     }
@@ -4535,14 +4536,14 @@ impl<'a> Interpreter<'a> {
         if src_end > source_len || dst_end > self.table_size {
             return Err(invalid!("core table.init out of range"));
         }
-        for (dst_slot, function_index) in self
-            .table_functions
-            .iter_mut()
-            .skip(dst)
-            .take(len)
-            .zip(segment.functions.iter().skip(src).copied())
-        {
-            *dst_slot = function_index;
+        // Bounds and every encoded index were checked before mutation; the
+        // module borrow keeps those source bytes immutable for this instance.
+        let mut functions = Reader::new(segment.functions);
+        for _ in 0..src {
+            functions.read_var_u32()?;
+        }
+        for dst_slot in self.table_functions.iter_mut().skip(dst).take(len) {
+            *dst_slot = functions.read_var_u32()?;
         }
         Ok(())
     }
@@ -6700,6 +6701,35 @@ mod tests {
     }
 
     #[test]
+    fn passive_element_borrows_validated_indices_and_preserves_failed_init() {
+        // Three references to function zero; the middle index uses a valid
+        // two-byte encoding, so source offsets count indices rather than bytes.
+        let elements = [1, 1, 0, 3, 0, 0x80, 0, 0];
+        let module = core_test_module(&[], false, Some((3, None)), None, Some(&elements));
+        let mut core = TestInterpreter::new(&module).expect("borrowed passive element");
+        assert!(
+            size_of::<super::ElementSegment<'_>>() <= 3 * size_of::<usize>(),
+            "a source segment must not reserve another mutable table"
+        );
+        assert_eq!(
+            core.module.element_segments[0].unwrap().functions,
+            [0, 0x80, 0, 0]
+        );
+        core.core_table_init(0, 1, 1, 1).expect("middle index");
+        assert_eq!(&core.table_functions[..3], &[u32::MAX, 0, u32::MAX]);
+        let before = core.table_functions;
+        assert!(core.core_table_init(0, 0, 2, 2).is_err());
+        assert_eq!(core.table_functions, before);
+        assert!(core.core_table_init(0, 3, 0, 1).is_err());
+        assert_eq!(core.table_functions, before);
+        core.element_dropped[0] = true;
+        assert!(core.core_table_init(0, 0, 0, 1).is_err());
+        assert_eq!(core.table_functions, before);
+        core.core_table_init(0, 0, 0, 0)
+            .expect("empty dropped segment");
+    }
+
+    #[test]
     fn active_element_segment_cannot_expand_the_initial_table() {
         let mut elements = Vec::new();
         push_test_u32(&mut elements, 1);
@@ -6982,6 +7012,48 @@ mod tests {
             ExecutionEvent::Done
         );
         assert_eq!(core.read_memory_u32(0).expect("ref.is_null"), 0);
+    }
+
+    #[test]
+    fn table_capacity_executes_the_last_slot_and_rejects_larger_limits() {
+        let capacity = super::CORE_WASM_TABLE_CAPACITY as u32;
+        let mut body = vec![OPCODE_I32_CONST];
+        push_test_i32(&mut body, capacity - 1);
+        body.push(super::OPCODE_REF_FUNC);
+        push_test_u32(&mut body, 0);
+        body.push(super::OPCODE_TABLE_SET);
+        push_test_u32(&mut body, 0);
+        body.push(OPCODE_I32_CONST);
+        push_test_i32(&mut body, 0);
+        body.push(OPCODE_I32_CONST);
+        push_test_i32(&mut body, capacity - 1);
+        body.push(super::OPCODE_TABLE_GET);
+        push_test_u32(&mut body, 0);
+        body.push(super::OPCODE_REF_IS_NULL);
+        body.push(super::OPCODE_I32_STORE);
+        push_test_u32(&mut body, 2);
+        push_test_u32(&mut body, 0);
+        let module = core_test_module(&body, true, Some((capacity, Some(capacity))), None, None);
+        let mut core = TestInterpreter::new(&module).expect("full-capacity table");
+        assert_eq!(
+            core.resume().expect("last table slot"),
+            ExecutionEvent::Done
+        );
+        assert_eq!(core.read_memory_u32(0).unwrap(), 0);
+
+        for (limits, expected) in [
+            ((capacity + 1, None), unsupported!("core table too large")),
+            (
+                (0, Some(capacity + 1)),
+                unsupported!("core table limit too large"),
+            ),
+        ] {
+            let module = core_test_module(&[], false, Some(limits), None, None);
+            match TestInterpreter::new(&module) {
+                Err(error) => assert_eq!(error, expected),
+                Ok(_) => panic!("table above the physical capacity was accepted"),
+            }
+        }
     }
 
     #[test]

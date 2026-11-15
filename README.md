@@ -230,8 +230,12 @@ The current Wasm profile is bounded as follows:
 | parameters / results per function | 12 / 1 |
 | value stack / locals / call frames | 128 / 32 / 64 |
 | control frames / decoded control targets | 512 / 320 |
-| `br_table` labels / table functions | 64 / 128 |
+| `br_table` labels / table functions | 64 / 256 |
 | data segments / element segments | 8 / 8 |
+
+Element segments borrow their validated immutable function-index bytes from
+the module. They do not each reserve another table-sized array; mutable table
+contents remain instance data.
 
 These are rejection ceilings, not truncation points. Raising one requires
 remeasuring the embedded object budget and adding its exact boundary test.
