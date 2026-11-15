@@ -1900,7 +1900,7 @@ impl<'a> Module<'a> {
             return Err(unsupported!("too many core wasm function types"));
         }
         self.type_count = count;
-        for index in 0..count {
+        for slot in self.types.iter_mut().take(count) {
             if section.read_u8()? != FUNC_TYPE_FORM {
                 return Err(invalid!("type section expects function forms"));
             }
@@ -1922,7 +1922,7 @@ impl<'a> Module<'a> {
             for slot in ty.results.iter_mut().take(result_count) {
                 *slot = ValueKind::decode(section.read_u8()?)?;
             }
-            self.types[index] = ty;
+            *slot = ty;
         }
         Ok(())
     }
@@ -2116,7 +2116,7 @@ impl<'a> Module<'a> {
             return Err(unsupported!("too many core wasm globals"));
         }
         self.global_count = count;
-        for index in 0..count {
+        for slot in self.globals.iter_mut().take(count) {
             let kind = ValueKind::decode(section.read_u8()?)?;
             let mutable = match section.read_u8()? {
                 0 => false,
@@ -2124,7 +2124,7 @@ impl<'a> Module<'a> {
                 _ => return Err(invalid!("invalid core global mutability")),
             };
             let initial = Self::parse_core_const_expr(section, kind)?;
-            self.globals[index] = Some(Global {
+            *slot = Some(Global {
                 kind,
                 mutable,
                 initial,
