@@ -206,11 +206,12 @@ impl<'guest, 'module> WasiImportPending<'guest, 'module> {
     }
 
     pub fn refuse(self, error: ExchangeError) -> Result<(), ExchangeError> {
-        // Both cases fail before admission. Accepted I/O, malformed replies
+        // These failures precede admission. Accepted I/O, malformed replies
         // and failed ownership transfers must still stop the run.
         let errno = match error {
             ExchangeError::Endpoint(error) if error.is_unavailable() => 2, // EACCES
             ExchangeError::UnboundFd(_) => 8,                              // EBADF
+            ExchangeError::Wasm(WasmError::PathTooLong) => 37,             // ENAMETOOLONG
             error => return Err(error),
         };
         self.call.refuse(

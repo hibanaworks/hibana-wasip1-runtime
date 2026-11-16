@@ -181,7 +181,7 @@ pub const LABEL_WASI_PATH_FILESTAT_GET_RET: u8 = 160;
 
 pub const WASIP1_IO_CHUNK_CAPACITY: usize = 96;
 pub const WASIP1_POLL_SUBSCRIPTION_CAPACITY: usize = 16;
-pub const WASIP1_PATH_CHUNK_CAPACITY: usize = 40;
+pub const WASIP1_PATH_CHUNK_CAPACITY: usize = 64;
 
 mod wasi;
 pub use wasi::*;

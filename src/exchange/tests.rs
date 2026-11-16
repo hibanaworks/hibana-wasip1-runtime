@@ -121,9 +121,10 @@ fn inline_io_len_only_clamps_partial_transfer_imports() {
 
 #[test]
 fn exact_path_and_clock_values_fail_fast() {
-    assert!(matches!(exact_path_reply_len(40), Ok(40)));
+    let capacity = crate::protocol::WASIP1_PATH_CHUNK_CAPACITY;
+    assert_eq!(exact_path_reply_len(capacity).unwrap() as usize, capacity);
     assert!(matches!(
-        exact_path_reply_len(41),
+        exact_path_reply_len(capacity + 1),
         Err(ExchangeError::Wasm(WasmError::Unsupported(code)))
             if code == UNSUPPORTED_WASIP1_PATH_REPLY_TOO_LARGE
     ));

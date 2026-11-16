@@ -343,6 +343,7 @@ pub enum WasmError {
     PendingMismatch,
     Trap,
     FuelExhausted,
+    PathTooLong,
 }
 
 impl WasmError {
@@ -359,6 +360,7 @@ impl WasmError {
             Self::PendingMismatch => 0x5700_0006,
             Self::Trap => 0x5700_0007,
             Self::FuelExhausted => 0x5700_0008,
+            Self::PathTooLong => 0x5700_0009,
         }
     }
 }
@@ -5138,7 +5140,7 @@ impl<'a> Vm<'a> {
 
     fn read_path_bytes(&self, ptr: u32, len: u32) -> Result<PathBytes, WasmError> {
         if len as usize > WASIP1_PATH_CHUNK_CAPACITY {
-            return Err(unsupported!("path import path too long"));
+            return Err(WasmError::PathTooLong);
         }
         let mut bytes = [0u8; WASIP1_PATH_CHUNK_CAPACITY];
         self.core.read_memory(ptr, &mut bytes[..len as usize])?;

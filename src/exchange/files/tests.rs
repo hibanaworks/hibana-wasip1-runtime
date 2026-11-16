@@ -14,6 +14,7 @@ use transport::TransportQueue;
 mod grouped;
 mod incoming;
 mod outgoing;
+mod paths;
 
 // The runtime still owns pin, polling and cancellation. This test clock always
 // returns spuriously and bounds the finite in-process exchange, without OS I/O.

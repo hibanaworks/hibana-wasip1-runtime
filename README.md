@@ -217,8 +217,10 @@ I/O completion payloads carry at most 96 bytes. Writes may complete a valid
 prefix and the guest may write the remainder. Directory requests must use a
 buffer of at most 96 bytes. Larger directory buffers are rejected, because
 silently shortening a directory read can be mistaken for end of directory.
-Path payloads at most 40 bytes,
-and fd metadata has one direct slot for each `u8` fd number. Mounted file
+Path payloads carry at most 64 bytes. A longer path returns WASI
+`ENAMETOOLONG` before any Endpoint operation and leaves the guest available for
+another call. Failed `path_open`/`path_filestat_get` calls do not write their output.
+Fd metadata has one direct slot for each `u8` fd number. Mounted file
 metadata is initialized with its actual Endpoint binding; no separate live-fd
 capacity limits the number of mounted objects.
 
