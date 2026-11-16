@@ -55,7 +55,7 @@ fn object() -> ChoreoFsObject<'static> {
     ChoreoFsObject::read_write(
         b"service/submit",
         ObjectId(1),
-        FdSpec::new(4, 66, 0),
+        FdSpec::new(4, 66),
         b"",
         protocol::FdBinding {
             read: Some(protocol::FdReadRow::Base),

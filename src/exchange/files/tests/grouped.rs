@@ -21,7 +21,7 @@ fn objects() -> [ChoreoFsObject<'static>; 3] {
         ChoreoFsObject::read_write(
             paths[i],
             ObjectId(i as u32),
-            FdSpec::new(4 + i as u8, 66, 0),
+            FdSpec::new(4 + i as u8, 66),
             b"",
             protocol::FdBinding {
                 read: Some(protocol::FdReadRow::Base),
@@ -56,7 +56,7 @@ fn grouped_files_reject_path_and_fd_collisions_before_any_operation() {
                         first.path()
                     },
                     ObjectId(9),
-                    FdSpec::new(if case == 0 { 4 } else { 5 }, 66, 0),
+                    FdSpec::new(if case == 0 { 4 } else { 5 }, 66),
                 );
                 assert!(matches!(
                     ChoreoFsFile::new(first, file).file(conflict),
@@ -64,7 +64,7 @@ fn grouped_files_reject_path_and_fd_collisions_before_any_operation() {
                 ));
             }
             2 => {
-                let invalid = ChoreoFsObject::new(b"../escape", ObjectId(9), FdSpec::new(7, 66, 0));
+                let invalid = ChoreoFsObject::new(b"../escape", ObjectId(9), FdSpec::new(7, 66));
                 let group = ChoreoFsFile::new(invalid, file).file(second).unwrap();
                 assert!(matches!(
                     ChoreoFsFiles::new(root).file(group),

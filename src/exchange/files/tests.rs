@@ -95,7 +95,7 @@ async fn each_real_wasm_close_uses_its_bound_endpoint() -> Result<(), ExchangeEr
         let object = crate::choreofs::ChoreoFsObject::new(
             b"service/review",
             crate::choreofs::ObjectId(1),
-            crate::choreofs::FdSpec::new(4, 64, 0),
+            crate::choreofs::FdSpec::new(4, 64),
         );
         let files = ChoreoFsFiles::new(root).file(ChoreoFsFile::new(object, file))?;
         let mut storage = Box::new(HibanaWasiGuestStorage::uninit());
@@ -388,7 +388,7 @@ async fn mounted_open_write_close_reach_choreofs_and_the_real_owner_effect()
     let object = ChoreoFsObject::writable(
         b"service/review",
         ObjectId(1),
-        FdSpec::new(4, 64, 0),
+        FdSpec::new(4, 64),
         protocol::FdBinding::write(protocol::FdWriteRow::Object),
     );
     let objects = ChoreoFsObjectSet::new([object]);
@@ -526,7 +526,7 @@ async fn rejected_object_close_can_retry_but_read_only_close_cannot_repeat_the_e
     let object = ChoreoFsObject::read_write(
         path,
         ObjectId(1),
-        FdSpec::new(4, 66, 0),
+        FdSpec::new(4, 66),
         b"result",
         protocol::FdBinding {
             read: Some(protocol::FdReadRow::Base),
@@ -610,7 +610,7 @@ async fn a_directory_reply_cannot_alias_a_mounted_file_descriptor() -> Result<()
     let [mut io, mut control] = owner.par().unwrap();
     assert_eq!(control.recv::<g::Msg<233, u32>>().await?, 42);
     let files = ChoreoFsFiles::new(root).file(ChoreoFsFile::new(
-        ChoreoFsObject::new(b"service/review", ObjectId(1), FdSpec::new(4, 64, 0)),
+        ChoreoFsObject::new(b"service/review", ObjectId(1), FdSpec::new(4, 64)),
         file,
     ))?;
     let mut storage = Box::new(HibanaWasiGuestStorage::uninit());
@@ -750,7 +750,7 @@ async fn completed_object_close_returns_access_error_without_replaying_or_faulti
     let object = ChoreoFsObject::writable(
         path,
         ObjectId(1),
-        FdSpec::new(4, 64, 0),
+        FdSpec::new(4, 64),
         protocol::FdBinding::write(protocol::FdWriteRow::Object),
     );
     let objects = ChoreoFsObjectSet::new([object]);
@@ -817,7 +817,7 @@ async fn a_mounted_file_without_the_global_close_cannot_emit_an_effect_request()
     file.send::<g::Msg<233, u32>>(&42).await?;
     assert_eq!(owner.recv::<g::Msg<233, u32>>().await?, 42);
     let files = ChoreoFsFiles::new(root).file(ChoreoFsFile::new(
-        ChoreoFsObject::new(b"service/review", ObjectId(1), FdSpec::new(4, 64, 0)),
+        ChoreoFsObject::new(b"service/review", ObjectId(1), FdSpec::new(4, 64)),
         file,
     ))?;
     let mut storage = Box::new(HibanaWasiGuestStorage::uninit());
@@ -885,7 +885,7 @@ async fn a_wasi_request_cannot_wait_for_a_different_view_held_by_the_same_guest(
     let object = ChoreoFsObject::writable(
         b"service/review",
         ObjectId(1),
-        FdSpec::new(4, 64, 0),
+        FdSpec::new(4, 64),
         protocol::FdBinding::write(protocol::FdWriteRow::Object),
     );
     let files = ChoreoFsFiles::new(root).file(ChoreoFsFile::new(object, file))?;
@@ -1013,7 +1013,7 @@ async fn a_successful_object_close_receives_its_real_endpoint_before_finishing_a
     let object = ChoreoFsObject::writable(
         path,
         ObjectId(1),
-        FdSpec::new(4, 64, 0),
+        FdSpec::new(4, 64),
         protocol::FdBinding::write(protocol::FdWriteRow::Object),
     );
     let objects = ChoreoFsObjectSet::new([object]);
@@ -1141,7 +1141,7 @@ async fn an_unavailable_file_open_returns_a_wasi_error_and_can_retry_after_the_r
     let object = ChoreoFsObject::writable(
         path,
         ObjectId(1),
-        FdSpec::new(4, 64, 0),
+        FdSpec::new(4, 64),
         protocol::FdBinding::write(protocol::FdWriteRow::Object),
     );
     let objects = ChoreoFsObjectSet::new([object]);
@@ -1352,7 +1352,7 @@ async fn unavailable_wasi_rows_return_errors_without_consuming_file_bindings()
         let object = ChoreoFsObject::writable(
             b"service/operation",
             ObjectId(1),
-            FdSpec::new(4, 64, 0),
+            FdSpec::new(4, 64),
             protocol::FdBinding::write(protocol::FdWriteRow::Object),
         );
         let files = ChoreoFsFiles::new(root).file(ChoreoFsFile::new(object, file))?;

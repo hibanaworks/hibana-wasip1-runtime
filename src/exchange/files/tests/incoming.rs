@@ -89,7 +89,7 @@ async fn incoming_file_reads_one_message_in_chunks_and_retries_an_unadmitted_rea
         let object = ChoreoFsObject::readable(
             b"inbox/notice",
             ObjectId(1),
-            FdSpec::new(4, 2, 0),
+            FdSpec::new(4, 2),
             &[],
             protocol::FdBinding::read(protocol::FdReadRow::Base),
         );
@@ -193,7 +193,7 @@ async fn nonblocking_incoming_reads_retry_without_losing_the_message() -> Result
     let object = ChoreoFsObject::readable(
         path,
         ObjectId(1),
-        FdSpec::new(4, 2, 0),
+        FdSpec::new(4, 2),
         &[],
         protocol::FdBinding::read(protocol::FdReadRow::Base),
     );
@@ -265,7 +265,7 @@ async fn incoming_file_capacity_failure_does_not_publish_a_partial_wasi_reply()
     let object = ChoreoFsObject::readable(
         b"inbox/notice",
         ObjectId(1),
-        FdSpec::new(4, 2, 0),
+        FdSpec::new(4, 2),
         &[],
         protocol::FdBinding::read(protocol::FdReadRow::Base),
     );
@@ -320,7 +320,7 @@ async fn cancelling_an_incoming_file_read_keeps_its_exact_pending_import_and_bin
     let object = ChoreoFsObject::readable(
         b"inbox/notice",
         ObjectId(1),
-        FdSpec::new(4, 2, 0),
+        FdSpec::new(4, 2),
         &[],
         protocol::FdBinding::read(protocol::FdReadRow::Base),
     );
@@ -430,7 +430,7 @@ async fn incoming_file_read_conveys_the_actual_branch_to_the_guests_other_view()
         let object = ChoreoFsObject::readable(
             b"inbox/notice",
             ObjectId(1),
-            FdSpec::new(4, 2, 0),
+            FdSpec::new(4, 2),
             &[],
             protocol::FdBinding::read(protocol::FdReadRow::Base),
         );
@@ -524,7 +524,7 @@ async fn reopening_an_incoming_file_receives_a_fresh_message_in_the_same_continu
     let object = ChoreoFsObject::readable(
         path,
         ObjectId(1),
-        FdSpec::new(4, 2, 0),
+        FdSpec::new(4, 2),
         &[],
         protocol::FdBinding::read(protocol::FdReadRow::Base),
     );

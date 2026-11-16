@@ -27,11 +27,11 @@ const FD_WRITE_RIGHT: u64 = 1 << 6;
 const ERRNO_ACCES: u16 = 2;
 const ERRNO_BADF: u16 = 8;
 
-static CHOREOFS_OBJECTS: ChoreoFsObjectSet<'static, 1> =
+static CHOREOFS_OBJECTS: ChoreoFsObjectSet<[ChoreoFsObject<'static>; 1]> =
     ChoreoFsObjectSet::new([ChoreoFsObject::writable(
         b"outputs/led/green",
         LED_GREEN_ID,
-        FdSpec::new(LED_GREEN_FD, FD_WRITE_RIGHT, 1),
+        FdSpec::new(LED_GREEN_FD, FD_WRITE_RIGHT),
         FdBinding::write(FdWriteRow::Object),
     )]);
 

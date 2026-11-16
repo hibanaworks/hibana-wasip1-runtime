@@ -18,13 +18,13 @@ async fn parallel_received_standard_requests_materialize_objects()
         ChoreoFsObject::writable(
             b"output",
             ObjectId(1),
-            FdSpec::new(4, 1 << 6, 1),
+            FdSpec::new(4, 1 << 6),
             FdBinding::write(FdWriteRow::Object),
         ),
         ChoreoFsObject::readable(
             b"input",
             ObjectId(2),
-            FdSpec::new(5, 1 << 1, 1),
+            FdSpec::new(5, 1 << 1),
             b"hello",
             FdBinding::read(FdReadRow::Base),
         ),
@@ -160,7 +160,7 @@ async fn received_write_rows_must_match_the_object_binding() -> Result<(), hiban
             let objects = ChoreoFsObjectSet::new([ChoreoFsObject::writable(
                 b"output",
                 ObjectId(1),
-                FdSpec::new(4, 1 << 6, 1),
+                FdSpec::new(4, 1 << 6),
                 FdBinding::write(binding_row),
             )]);
             let fs = objects.choreofs();

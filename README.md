@@ -354,14 +354,21 @@ endpoint borrow until their last use. Finish the operation before sending its
 completion. `FdWriteReq` and `FdWriteObjectReq` select distinct write rows;
 ChoreoFS checks that the received row matches the object's fd binding.
 
+`ChoreoFsObjectSet::new` keeps the caller's array or borrowed slice of
+`ChoreoFsObject` descriptions. `choreofs()` borrows those descriptions directly;
+it does not copy paths, descriptor rights and materials into separate tables.
+The runtime allocates nothing. Hosts may supply their own variable-length
+storage without a different filesystem API. Descriptor binding generations
+remain in the runtime's live binding table, rather than in immutable file data.
+
 `path_open` checks the requested base I/O mode against the material, its actual
-binding, and its ledger rights. A read request cannot open a writer; conflicting
+binding, and its descriptor rights. A read request cannot open a writer; conflicting
 applicable modes and requests with no applicable I/O capability are denied.
 As WASI permits, directory enumeration rights are inapplicable to files, and
 byte-read rights are inapplicable to directories. Inheriting rights never become
 base rights. Objects retain fixed capabilities. `read_write` objects borrow their contents
 from the answering role. Each successful open returns only the I/O bindings
-requested by that open, within the material and ledger rights. `fdstat` cannot
+requested by that open, within the material and descriptor rights. `fdstat` cannot
 report rights missing from that live binding. This is not a mutable directory
 inheritance implementation.
 

@@ -49,50 +49,17 @@ const FD_READDIR_RIGHT: u64 = 1 << 14;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ObjectId(pub u32);
 
-/// Immutable path-to-object fact consumed by local ChoreoFS object logic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ChoreoFsFact<'a> {
-    path: &'a [u8],
-    object: ObjectId,
-}
-
-impl<'a> ChoreoFsFact<'a> {
-    const EMPTY: Self = Self {
-        path: &[],
-        object: ObjectId(0),
-    };
-
-    pub const fn new(path: &'a [u8], object: ObjectId) -> Self {
-        Self { path, object }
-    }
-
-    pub const fn path(&self) -> &'a [u8] {
-        self.path
-    }
-
-    pub const fn object(&self) -> ObjectId {
-        self.object
-    }
-}
-
-/// Immutable fd materialization spec for one ChoreoFS object.
-///
-/// This helper is only shorthand for ledger facts. It does not own protocol
-/// progress, route selection, or boundary authority.
+/// Immutable descriptor number and I/O rights for one filesystem object.
+/// Endpoint progress remains the authority for executing its operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FdSpec {
     fd: u8,
     rights: u64,
-    generation: u32,
 }
 
 impl FdSpec {
-    pub const fn new(fd: u8, rights: u64, generation: u32) -> Self {
-        Self {
-            fd,
-            rights,
-            generation,
-        }
+    pub const fn new(fd: u8, rights: u64) -> Self {
+        Self { fd, rights }
     }
 
     pub const fn fd(&self) -> u8 {
@@ -102,16 +69,10 @@ impl FdSpec {
     pub const fn rights(&self) -> u64 {
         self.rights
     }
-
-    pub const fn generation(&self) -> u32 {
-        self.generation
-    }
 }
 
-/// Const helper for writing ChoreoFS path/object and fd facts as one object.
-///
-/// `ChoreoFsObject` is not a manifest and not an authority table. It only expands
-/// into [`ChoreoFsFact`] and [`LedgerFdFact`] for local object facts.
+/// Immutable path, descriptor and material owned by the answering participant.
+/// This data never grants an operation absent from its Endpoint choreography.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChoreoFsObject<'a> {
     path: &'a [u8],
@@ -211,60 +172,35 @@ impl<'a> ChoreoFsObject<'a> {
         self.fd
     }
 
-    pub const fn choreofs_fact(&self) -> ChoreoFsFact<'a> {
-        ChoreoFsFact::new(self.path, self.object)
-    }
-
-    pub const fn ledger_fd_fact(&self) -> LedgerFdFact {
-        LedgerFdFact::new(self.fd.fd, self.object, self.fd.rights, self.fd.generation)
-    }
-
-    const fn material(&self) -> ChoreoFsObjectMaterial<'a> {
-        self.material
+    pub const fn file_type(&self) -> u8 {
+        match self.material.kind {
+            ChoreoFsObjectMaterialKind::Readdir(_) => protocol::WASIP1_FILETYPE_DIRECTORY,
+            _ => protocol::WASIP1_FILETYPE_REGULAR_FILE,
+        }
     }
 }
 
-/// Bounded static expansion of ChoreoFS object facts.
+/// Caller-owned object descriptions, kept in their original array or slice.
+/// The runtime performs no allocation and creates no duplicate metadata arrays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ChoreoFsObjectSet<'a, const N: usize> {
-    choreofs: [ChoreoFsFact<'a>; N],
-    ledger: [LedgerFdFact; N],
-    materials: [ChoreoFsObjectMaterial<'a>; N],
+pub struct ChoreoFsObjectSet<O> {
+    objects: O,
 }
 
-impl<'a, const N: usize> ChoreoFsObjectSet<'a, N> {
-    pub const fn new(specs: [ChoreoFsObject<'a>; N]) -> Self {
-        let mut choreofs = [ChoreoFsFact::EMPTY; N];
-        let mut ledger = [LedgerFdFact::EMPTY; N];
-        let mut materials = [ChoreoFsObjectMaterial::EMPTY; N];
-        let mut idx = 0usize;
-        while idx < N {
-            choreofs[idx] = specs[idx].choreofs_fact();
-            ledger[idx] = specs[idx].ledger_fd_fact();
-            materials[idx] = specs[idx].material();
-            idx += 1;
+impl<O> ChoreoFsObjectSet<O> {
+    pub const fn new(objects: O) -> Self {
+        Self { objects }
+    }
+}
+
+impl<'a, O: AsRef<[ChoreoFsObject<'a>]>> ChoreoFsObjectSet<O> {
+    pub fn choreofs<'objects>(&'objects self) -> ChoreoFs<'objects>
+    where
+        'a: 'objects,
+    {
+        ChoreoFs {
+            objects: self.objects.as_ref(),
         }
-        Self {
-            choreofs,
-            ledger,
-            materials,
-        }
-    }
-
-    pub const fn choreofs_facts(&self) -> ChoreoFsFacts<'_> {
-        ChoreoFsFacts::new(&self.choreofs)
-    }
-
-    pub const fn ledger_facts(&self) -> LedgerFacts<'_> {
-        LedgerFacts::new(&self.ledger)
-    }
-
-    pub const fn choreofs(&self) -> ChoreoFs<'_> {
-        ChoreoFs::new_with_materials(
-            self.choreofs_facts(),
-            self.ledger_facts(),
-            ChoreoFsObjectMaterials::new(&self.materials),
-        )
     }
 }
 
@@ -276,12 +212,6 @@ struct ChoreoFsObjectMaterial<'a> {
 }
 
 impl<'a> ChoreoFsObjectMaterial<'a> {
-    const EMPTY: Self = Self {
-        object: ObjectId(0),
-        binding: FdBinding::none(),
-        kind: ChoreoFsObjectMaterialKind::Empty,
-    };
-
     const fn empty(object: ObjectId) -> Self {
         Self {
             object,
@@ -332,145 +262,7 @@ enum ChoreoFsObjectMaterialKind<'a> {
     ReadWrite(&'a [u8]),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ChoreoFsObjectMaterials<'a> {
-    entries: &'a [ChoreoFsObjectMaterial<'a>],
-}
-
-impl<'a> ChoreoFsObjectMaterials<'a> {
-    const fn empty() -> Self {
-        Self { entries: &[] }
-    }
-
-    const fn new(entries: &'a [ChoreoFsObjectMaterial<'a>]) -> Self {
-        Self { entries }
-    }
-
-    pub fn object(&self, object: ObjectId) -> Option<ChoreoFsObjectMaterial<'a>> {
-        let mut idx = 0usize;
-        while idx < self.entries.len() {
-            let entry = self.entries[idx];
-            if entry.object == object {
-                return Some(entry);
-            }
-            idx += 1;
-        }
-        None
-    }
-}
-
-/// ChoreoFS fact resolver. It does not own protocol progress or route authority.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ChoreoFsFacts<'a> {
-    entries: &'a [ChoreoFsFact<'a>],
-}
-
-impl<'a> ChoreoFsFacts<'a> {
-    pub const fn new(entries: &'a [ChoreoFsFact<'a>]) -> Self {
-        Self { entries }
-    }
-
-    pub const fn entries(&self) -> &'a [ChoreoFsFact<'a>] {
-        self.entries
-    }
-
-    pub fn resolve(&self, path: &[u8]) -> Option<ObjectId> {
-        let mut idx = 0usize;
-        while idx < self.entries.len() {
-            let entry = self.entries[idx];
-            if entry.path == path {
-                return Some(entry.object);
-            }
-            idx += 1;
-        }
-        None
-    }
-}
-
-/// Immutable fd/object materialization fact.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LedgerFdFact {
-    fd: u8,
-    object: ObjectId,
-    rights: u64,
-    generation: u32,
-}
-
-impl LedgerFdFact {
-    const EMPTY: Self = Self {
-        fd: 0,
-        object: ObjectId(0),
-        rights: 0,
-        generation: 0,
-    };
-
-    pub const fn new(fd: u8, object: ObjectId, rights: u64, generation: u32) -> Self {
-        Self {
-            fd,
-            object,
-            rights,
-            generation,
-        }
-    }
-
-    pub const fn fd(&self) -> u8 {
-        self.fd
-    }
-
-    pub const fn object(&self) -> ObjectId {
-        self.object
-    }
-
-    pub const fn rights(&self) -> u64 {
-        self.rights
-    }
-
-    pub const fn generation(&self) -> u32 {
-        self.generation
-    }
-}
-
-/// Read-only ledger facts. The choreography still owns progress authority.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LedgerFacts<'a> {
-    fds: &'a [LedgerFdFact],
-}
-
-impl<'a> LedgerFacts<'a> {
-    pub const fn new(fds: &'a [LedgerFdFact]) -> Self {
-        Self { fds }
-    }
-
-    pub const fn fds(&self) -> &'a [LedgerFdFact] {
-        self.fds
-    }
-
-    pub fn fd(&self, fd: u8) -> Option<LedgerFdFact> {
-        let mut idx = 0usize;
-        while idx < self.fds.len() {
-            let fact = self.fds[idx];
-            if fact.fd == fd {
-                return Some(fact);
-            }
-            idx += 1;
-        }
-        None
-    }
-
-    pub fn object_with_rights(&self, object: ObjectId, rights: u64) -> Option<LedgerFdFact> {
-        let mut idx = 0usize;
-        while idx < self.fds.len() {
-            let fact = self.fds[idx];
-            if fact.object == object && fact.rights & rights == rights {
-                return Some(fact);
-            }
-            idx += 1;
-        }
-        None
-    }
-}
-
-/// ChoreoFS object facts and fd ledger.
+/// Filesystem materialization over the participant's immutable object descriptions.
 ///
 /// This type never owns endpoint progress. It only turns an already admitted
 /// WASI request into a typed object operation token. Pass the value returned by
@@ -530,38 +322,37 @@ impl<'a> LedgerFacts<'a> {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChoreoFs<'a> {
-    choreofs: ChoreoFsFacts<'a>,
-    ledger: LedgerFacts<'a>,
-    materials: ChoreoFsObjectMaterials<'a>,
+    objects: &'a [ChoreoFsObject<'a>],
 }
 
 impl<'a> ChoreoFs<'a> {
-    pub const fn new(choreofs: ChoreoFsFacts<'a>, ledger: LedgerFacts<'a>) -> Self {
-        Self {
-            choreofs,
-            ledger,
-            materials: ChoreoFsObjectMaterials::empty(),
-        }
+    /// Query immutable path metadata; this does not admit a WASI operation.
+    pub fn resolve(&self, path: &[u8]) -> Option<ObjectId> {
+        self.objects
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| entry.object)
     }
 
-    const fn new_with_materials(
-        choreofs: ChoreoFsFacts<'a>,
-        ledger: LedgerFacts<'a>,
-        materials: ChoreoFsObjectMaterials<'a>,
-    ) -> Self {
-        Self {
-            choreofs,
-            ledger,
-            materials,
-        }
+    fn object(&self, object: ObjectId) -> Option<ChoreoFsObjectMaterial<'a>> {
+        self.objects
+            .iter()
+            .find(|entry| entry.object == object)
+            .map(|entry| entry.material)
     }
 
-    pub const fn facts(&self) -> ChoreoFsFacts<'a> {
-        self.choreofs
+    fn fd(&self, fd: u8) -> Option<FdSpec> {
+        self.objects
+            .iter()
+            .find(|entry| entry.fd.fd == fd)
+            .map(|entry| entry.fd)
     }
 
-    pub const fn ledger(&self) -> LedgerFacts<'a> {
-        self.ledger
+    fn object_with_rights(&self, object: ObjectId, rights: u64) -> Option<FdSpec> {
+        self.objects
+            .iter()
+            .find(|entry| entry.object == object && entry.fd.rights & rights == rights)
+            .map(|entry| entry.fd)
     }
 
     /// Execute the received `PathOpenReq` request against these object facts.
@@ -573,13 +364,11 @@ impl<'a> ChoreoFs<'a> {
     }
 
     fn open_object(&self, open: protocol::PathOpen) -> ChoreoFsOpen<'static> {
-        let Some(object) = self
-            .choreofs
-            .resolve(open.path().strip_prefix(b"/").unwrap_or(open.path()))
+        let Some(object) = self.resolve(open.path().strip_prefix(b"/").unwrap_or(open.path()))
         else {
             return ChoreoFsOpen::denied(open, None, ERRNO_NOENT);
         };
-        let Some(material) = self.materials.object(object) else {
+        let Some(material) = self.object(object) else {
             return ChoreoFsOpen::denied(open, Some(object), ERRNO_NOENT);
         };
         if open.fd_flags() & !5 != 0 {
@@ -605,7 +394,7 @@ impl<'a> ChoreoFs<'a> {
         if !binding_allows_rights(material.binding(), required_rights) {
             return ChoreoFsOpen::denied(open, Some(object), ERRNO_ACCES);
         }
-        let Some(fact) = self.ledger.object_with_rights(object, required_rights) else {
+        let Some(fact) = self.object_with_rights(object, required_rights) else {
             return ChoreoFsOpen::denied(open, Some(object), ERRNO_ACCES);
         };
         let binding = material.binding();
@@ -666,7 +455,6 @@ impl<'a> ChoreoFs<'a> {
             | ChoreoFsObjectMaterialKind::ReadWrite(bytes)
                 if material.binding.read.is_some()
                     && self
-                        .ledger
                         .fd(read.fd())
                         .is_some_and(|fact| fact.rights & FD_READ_RIGHT != 0) =>
             {
@@ -699,7 +487,6 @@ impl<'a> ChoreoFs<'a> {
                 object,
                 ChoreoFsObjectMaterialKind::Writable | ChoreoFsObjectMaterialKind::ReadWrite(_),
             )) if self
-                .ledger
                 .fd(write.fd())
                 .is_some_and(|fact| fact.rights & FD_WRITE_RIGHT != 0)
                 && self
@@ -760,9 +547,8 @@ impl<'a> ChoreoFs<'a> {
 
     fn path_stat(&self, request: protocol::PathFilestatGet) -> protocol::PathFilestatRet {
         protocol::PathFilestatRet(
-            self.choreofs
-                .resolve(request.path())
-                .and_then(|object| self.materials.object(object))
+            self.resolve(request.path())
+                .and_then(|object| self.object(object))
                 .map(Self::material_stat)
                 .unwrap_or_else(|| protocol::FileStat::new_with_errno(0, 0, ERRNO_NOENT)),
         )
@@ -805,9 +591,10 @@ impl<'a> ChoreoFs<'a> {
     }
 
     fn material_for_fd(&self, fd: u8) -> Option<ChoreoFsObjectMaterial<'a>> {
-        self.ledger
-            .fd(fd)
-            .and_then(|fact| self.materials.object(fact.object()))
+        self.objects
+            .iter()
+            .find(|entry| entry.fd.fd == fd)
+            .map(|entry| entry.material)
     }
 }
 
@@ -1127,64 +914,110 @@ const fn rights_from_binding(binding: FdBinding) -> MemRights {
 mod tests {
     use super::*;
 
-    static OBJECTS: ChoreoFsObjectSet<'static, 2> = ChoreoFsObjectSet::new([
+    static OBJECTS: ChoreoFsObjectSet<[ChoreoFsObject<'static>; 2]> = ChoreoFsObjectSet::new([
         ChoreoFsObject::new(
             b"outputs/led/green",
             ObjectId(1),
-            FdSpec::new(10, FD_WRITE_RIGHT, 100),
+            FdSpec::new(10, FD_WRITE_RIGHT),
         ),
-        ChoreoFsObject::new(b"outputs/led/red", ObjectId(2), FdSpec::new(11, 0b10, 101)),
+        ChoreoFsObject::new(b"outputs/led/red", ObjectId(2), FdSpec::new(11, 0b10)),
     ]);
 
-    static RUNTIME_OBJECTS: ChoreoFsObjectSet<'static, 3> = ChoreoFsObjectSet::new([
-        ChoreoFsObject::readdir(
-            b"objects",
-            ObjectId(10),
-            FdSpec::new(4, FD_READDIR_RIGHT, 0),
-            b"log\n",
-            FdBinding::readdir(protocol::FdReaddirRow::Base),
-        ),
-        ChoreoFsObject::readable(
-            b"objects/log",
-            ObjectId(11),
-            FdSpec::new(5, FD_READ_RIGHT, 0),
-            b"session=attached\n",
-            FdBinding::read(protocol::FdReadRow::Base),
-        ),
-        ChoreoFsObject::writable(
-            b"outputs/led/green",
-            ObjectId(12),
-            FdSpec::new(6, FD_WRITE_RIGHT, 0),
-            FdBinding::write(protocol::FdWriteRow::Object),
-        ),
-    ]);
+    static RUNTIME_OBJECTS: ChoreoFsObjectSet<[ChoreoFsObject<'static>; 3]> =
+        ChoreoFsObjectSet::new([
+            ChoreoFsObject::readdir(
+                b"objects",
+                ObjectId(10),
+                FdSpec::new(4, FD_READDIR_RIGHT),
+                b"log\n",
+                FdBinding::readdir(protocol::FdReaddirRow::Base),
+            ),
+            ChoreoFsObject::readable(
+                b"objects/log",
+                ObjectId(11),
+                FdSpec::new(5, FD_READ_RIGHT),
+                b"session=attached\n",
+                FdBinding::read(protocol::FdReadRow::Base),
+            ),
+            ChoreoFsObject::writable(
+                b"outputs/led/green",
+                ObjectId(12),
+                FdSpec::new(6, FD_WRITE_RIGHT),
+                FdBinding::write(protocol::FdWriteRow::Object),
+            ),
+        ]);
 
     #[test]
-    fn object_set_expands_choreofs_and_ledger_facts() {
+    fn object_storage_preserves_paths_descriptors_and_rights() {
         let choreofs = OBJECTS.choreofs();
 
-        assert_eq!(choreofs.facts().entries().len(), 2);
-        assert_eq!(
-            choreofs.facts().resolve(b"outputs/led/green"),
-            Some(ObjectId(1))
-        );
-        assert_eq!(
-            choreofs.facts().resolve(b"outputs/led/red"),
-            Some(ObjectId(2))
-        );
-        assert_eq!(choreofs.facts().resolve(b"outputs/led/yellow"), None);
+        assert_eq!(choreofs.objects.len(), 2);
+        assert_eq!(choreofs.resolve(b"outputs/led/green"), Some(ObjectId(1)));
+        assert_eq!(choreofs.resolve(b"outputs/led/red"), Some(ObjectId(2)));
+        assert_eq!(choreofs.resolve(b"outputs/led/yellow"), None);
 
-        let green_fd = choreofs.ledger().fd(10).expect("green fd fact");
-        assert_eq!(green_fd.object(), ObjectId(1));
+        let green_fd = choreofs.fd(10).expect("green fd fact");
+        assert_eq!(choreofs.resolve(b"outputs/led/green"), Some(ObjectId(1)));
         assert_eq!(green_fd.rights(), FD_WRITE_RIGHT);
-        assert_eq!(green_fd.generation(), 100);
 
-        let red_fd = choreofs.ledger().fd(11).expect("red fd fact");
-        assert_eq!(red_fd.object(), ObjectId(2));
+        let red_fd = choreofs.fd(11).expect("red fd fact");
+        assert_eq!(choreofs.resolve(b"outputs/led/red"), Some(ObjectId(2)));
         assert_eq!(red_fd.rights(), 0b10);
-        assert_eq!(red_fd.generation(), 101);
 
-        assert_eq!(choreofs.ledger().fd(12), None);
+        assert_eq!(choreofs.fd(12), None);
+    }
+
+    #[test]
+    fn borrowed_object_slices_and_arrays_materialize_the_same_requests() {
+        let descriptions = [
+            ChoreoFsObject::readable(
+                b"reports/result",
+                ObjectId(7),
+                FdSpec::new(9, FD_READ_RIGHT),
+                b"complete",
+                FdBinding::read(protocol::FdReadRow::Base),
+            ),
+            ChoreoFsObject::readdir(
+                b"reports",
+                ObjectId(8),
+                FdSpec::new(10, FD_READDIR_RIGHT),
+                b"directory bytes",
+                FdBinding::readdir(protocol::FdReaddirRow::Base),
+            ),
+        ];
+        let array = ChoreoFsObjectSet::new(descriptions);
+        let slice = ChoreoFsObjectSet::new(descriptions.as_slice());
+        for (path, rights) in [
+            (b"reports/result".as_slice(), FD_READ_RIGHT),
+            (b"reports".as_slice(), FD_READDIR_RIGHT),
+            (b"reports/missing".as_slice(), FD_READ_RIGHT),
+        ] {
+            let request = protocol::PathOpen::new(3, rights, path).unwrap();
+            assert_eq!(
+                array.choreofs().open_object(request),
+                slice.choreofs().open_object(request)
+            );
+        }
+        assert_eq!(
+            slice
+                .choreofs()
+                .read_object(protocol::FdRead::new(9, 8).unwrap())
+                .read_from(0)
+                .unwrap(),
+            array
+                .choreofs()
+                .read_object(protocol::FdRead::new(9, 8).unwrap())
+                .read_from(0)
+                .unwrap(),
+        );
+        assert_eq!(
+            descriptions[0].file_type(),
+            protocol::WASIP1_FILETYPE_REGULAR_FILE
+        );
+        assert_eq!(
+            descriptions[1].file_type(),
+            protocol::WASIP1_FILETYPE_DIRECTORY
+        );
     }
 
     #[test]
@@ -1240,7 +1073,7 @@ mod tests {
         let objects = ChoreoFsObjectSet::new([ChoreoFsObject::read_write(
             b"file",
             ObjectId(40),
-            FdSpec::new(6, FD_READ_RIGHT | FD_WRITE_RIGHT, 1),
+            FdSpec::new(6, FD_READ_RIGHT | FD_WRITE_RIGHT),
             &contents,
             both,
         )]);
@@ -1288,32 +1121,32 @@ mod tests {
     #[ignore = "exports actual ChoreoFS decisions for the Lean correspondence gate"]
     fn export_actual_path_rights_decisions() {
         use std::fmt::Write;
-        static OBJECTS: ChoreoFsObjectSet<'static, 5> = ChoreoFsObjectSet::new([
-            ChoreoFsObject::new(b"empty", ObjectId(20), FdSpec::new(7, 0, 0)),
+        static OBJECTS: ChoreoFsObjectSet<[ChoreoFsObject<'static>; 5]> = ChoreoFsObjectSet::new([
+            ChoreoFsObject::new(b"empty", ObjectId(20), FdSpec::new(7, 0)),
             ChoreoFsObject::readable(
                 b"reader",
                 ObjectId(21),
-                FdSpec::new(8, FD_READ_RIGHT, 0),
+                FdSpec::new(8, FD_READ_RIGHT),
                 b"",
                 FdBinding::read(protocol::FdReadRow::Base),
             ),
             ChoreoFsObject::writable(
                 b"writer",
                 ObjectId(22),
-                FdSpec::new(9, FD_WRITE_RIGHT, 0),
+                FdSpec::new(9, FD_WRITE_RIGHT),
                 FdBinding::write(protocol::FdWriteRow::Object),
             ),
             ChoreoFsObject::readdir(
                 b"directory",
                 ObjectId(23),
-                FdSpec::new(10, FD_READDIR_RIGHT, 0),
+                FdSpec::new(10, FD_READDIR_RIGHT),
                 b"",
                 FdBinding::readdir(protocol::FdReaddirRow::Base),
             ),
             ChoreoFsObject::read_write(
                 b"file",
                 ObjectId(24),
-                FdSpec::new(11, FD_READ_RIGHT | FD_WRITE_RIGHT, 0),
+                FdSpec::new(11, FD_READ_RIGHT | FD_WRITE_RIGHT),
                 b"",
                 FdBinding {
                     read: Some(protocol::FdReadRow::Base),
@@ -1364,30 +1197,30 @@ mod tests {
 
     #[test]
     fn path_open_still_requires_both_actual_binding_and_ledger_right() {
-        static OBJECTS: ChoreoFsObjectSet<'static, 4> = ChoreoFsObjectSet::new([
+        static OBJECTS: ChoreoFsObjectSet<[ChoreoFsObject<'static>; 4]> = ChoreoFsObjectSet::new([
             ChoreoFsObject::writable(
                 b"no-binding",
                 ObjectId(30),
-                FdSpec::new(7, FD_WRITE_RIGHT, 0),
+                FdSpec::new(7, FD_WRITE_RIGHT),
                 FdBinding::none(),
             ),
             ChoreoFsObject::writable(
                 b"no-ledger-right",
                 ObjectId(31),
-                FdSpec::new(8, FD_READ_RIGHT, 0),
+                FdSpec::new(8, FD_READ_RIGHT),
                 FdBinding::write(protocol::FdWriteRow::Object),
             ),
             ChoreoFsObject::readable(
                 b"wrong-binding",
                 ObjectId(32),
-                FdSpec::new(9, FD_READ_RIGHT, 0),
+                FdSpec::new(9, FD_READ_RIGHT),
                 b"",
                 FdBinding::write(protocol::FdWriteRow::Object),
             ),
             ChoreoFsObject::writable(
                 b"valid",
                 ObjectId(33),
-                FdSpec::new(10, FD_WRITE_RIGHT, 0),
+                FdSpec::new(10, FD_WRITE_RIGHT),
                 FdBinding::write(protocol::FdWriteRow::Object),
             ),
         ]);
