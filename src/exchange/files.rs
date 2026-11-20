@@ -10,9 +10,8 @@ pub struct ChoreoFsFile<'run, const ROLE: u8, Objects> {
     objects: Objects,
 }
 
-/// A close can receive an actual owned Endpoint before the Wasm import completes.
-/// The stored value is part of the file's exclusive borrow, never an approval flag.
-/// Only the ordinary close and an owned Endpoint message implement this contract.
+/// A close can wait for its peer's unit acknowledgement or receive an owned
+/// Endpoint before the Wasm import completes. Only an owned result needs storage.
 pub trait ChoreoFsClose: sealed::Close {}
 impl<M: sealed::Close> ChoreoFsClose for M {}
 
@@ -38,9 +37,9 @@ impl<'path, 'run, const ROLE: u8> ChoreoFsFile<'run, ROLE, (sealed::Object<'path
 impl<'path, 'run, const ROLE: u8, Read: ChoreoFsRead, Write: ChoreoFsWrite, More>
     ChoreoFsFile<'run, ROLE, (sealed::Object<'path, 'run, (), Read, Write>, More)>
 {
-    /// Bind the successful object-close reply to its actual owned continuation.
-    /// The message must occur in the same global; a fabricated wire value cannot
-    /// provide the Endpoint or complete the import.
+    /// Await the projected completion message after a successful close.
+    /// A unit message acknowledges the operation. An Endpoint message also
+    /// transfers the continuation into the file. A rejected close awaits neither.
     ///
     /// ```compile_fail,E0277
     /// use hibana::{Endpoint, g};
@@ -745,6 +744,18 @@ mod sealed {
         async fn receive<'borrow, 'run, const ROLE: u8>(
             _: &mut EndpointBorrow<'borrow, 'run, ROLE>,
         ) -> Result<(), ExchangeError> {
+            Ok(())
+        }
+    }
+    impl<const LABEL: u8> Close for hibana::g::Msg<LABEL, ()> {
+        type Value<'run> = ();
+        type Storage<'run> = ();
+        fn empty<'run>() -> Self::Storage<'run> {}
+        fn store<'run>(_: &mut (), _: ()) {}
+        async fn receive<'borrow, 'run, const ROLE: u8>(
+            endpoint: &mut EndpointBorrow<'borrow, 'run, ROLE>,
+        ) -> Result<(), ExchangeError> {
+            endpoint.recv::<Self>().await?;
             Ok(())
         }
     }
