@@ -156,15 +156,17 @@ impl<'a> WasiMachine<'a> {
         Ok(())
     }
 
-    pub fn resume_wasi_boundary(
-        &mut self,
+    pub fn resume_wasi_boundary<'step>(
+        &'step mut self,
         budget: BudgetRun,
-    ) -> Result<WasiBoundaryStep<'_, 'a>, ExchangeError> {
+        read_interrupt: core::pin::Pin<&'step mut dyn Future<Output = ()>>,
+    ) -> Result<WasiBoundaryStep<'step, 'a>, ExchangeError> {
         let event = self.guest.resume(budget);
         match event? {
             Event::Call(call) => Ok(WasiBoundaryStep::ImportPending(WasiImportPending {
                 call,
                 guest: self,
+                read_interrupt,
             })),
             Event::MemoryGrowPending(pending) => {
                 Ok(WasiBoundaryStep::MemoryGrowPending(WasiMemoryGrowPending {
@@ -194,6 +196,7 @@ pub(crate) enum WasiBoundaryStep<'guest, 'module> {
 pub(crate) struct WasiImportPending<'guest, 'module> {
     guest: &'guest mut WasiMachine<'module>,
     call: Call,
+    read_interrupt: core::pin::Pin<&'guest mut dyn Future<Output = ()>>,
 }
 
 impl<'guest, 'module> WasiImportPending<'guest, 'module> {

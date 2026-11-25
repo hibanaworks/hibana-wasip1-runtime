@@ -127,8 +127,8 @@ async fn incoming_file_reads_one_message_in_chunks_and_retries_an_unadmitted_rea
 
 #[hibana_runtime::main(Clock(0))]
 #[test]
-async fn nonblocking_incoming_reads_retry_without_losing_the_message() -> Result<(), ExchangeError>
-{
+async fn unavailable_and_interrupted_incoming_reads_preserve_the_next_message()
+-> Result<(), ExchangeError> {
     let path = b"inbox/notice";
     let mut body = vec![0];
     for (flags, payload) in [(4, b"first".as_slice()), (0, b"second".as_slice())] {
@@ -138,12 +138,10 @@ async fn nonblocking_incoming_reads_retry_without_losing_the_message() -> Result
         constant(flags, &mut body);
         body.extend_from_slice(&[0x41, 0, 0x10, 0]);
         require_equal(0, &mut body);
-        if flags == 4 {
-            read(7, 6, &[], &mut body);
-            // The sender delays the data until after the actual EAGAIN.
-            body.extend_from_slice(&[0x41, 3, 0x10, 2]);
-            require_equal(0, &mut body);
-        }
+        read(7, if flags == 4 { 6 } else { 11 }, &[], &mut body);
+        // The peer sends only after this real guest observes EAGAIN or ECANCELED.
+        body.extend_from_slice(&[0x41, 3, 0x10, 2]);
+        require_equal(0, &mut body);
         read(7, 0, payload, &mut body);
         read(7, 0, &[], &mut body);
         body.extend_from_slice(&[0x41, 4, 0x10, 2]);
@@ -159,25 +157,20 @@ async fn nonblocking_incoming_reads_retry_without_losing_the_message() -> Result
         g::send::<1, 2, protocol::FdCloseReqMsg>(),
         g::send::<2, 1, protocol::FdCloseRetMsg>(),
     );
-    let source = g::seq(
-        g::send::<2, 0, Loan>(),
+    let visit = g::seq(
+        open,
         g::seq(
-            open,
-            g::seq(
-                g::par(
-                    g::send::<2, 1, Notice>(),
-                    g::seq(
-                        g::send::<0, 2, protocol::FdCloseReqMsg>(),
-                        g::send::<2, 0, protocol::FdCloseRetMsg>(),
-                    ),
-                ),
+            g::par(
+                g::send::<2, 1, Notice>(),
                 g::seq(
-                    close,
-                    g::seq(open, g::seq(g::send::<2, 1, Notice>(), close)),
+                    g::send::<0, 2, protocol::FdCloseReqMsg>(),
+                    g::send::<2, 0, protocol::FdCloseRetMsg>(),
                 ),
             ),
+            close,
         ),
     );
+    let source = g::seq(g::send::<2, 0, Loan>(), g::seq(visit, visit));
     let p = project::<0>(&source);
     let f = project::<1>(&source);
     let o = project::<2>(&source);
@@ -207,7 +200,14 @@ async fn nonblocking_incoming_reads_retry_without_losing_the_message() -> Result
     let guest = storage.init(&module, GuestMemory::new(&mut memory), files)?;
     async {
         async {
-            let (exit, _) = guest.run().await?;
+            let mut signals = 0;
+            let (exit, _) = guest
+                .run_with_read_interrupt(async || {
+                    hibana_runtime::yield_now().await;
+                    signals += 1;
+                })
+                .await?;
+            assert_eq!(signals, 1);
             assert_eq!(exit.status(), 0);
         };
         async {
@@ -229,8 +229,12 @@ async fn nonblocking_incoming_reads_retry_without_losing_the_message() -> Result
                 .opened_ret();
             assert_eq!(opened.0.errno(), 0);
             owner.send::<protocol::PathOpenRetMsg>(&opened).await?;
-            hibana_runtime::yield_now().await;
+            let request = owner.recv::<protocol::FdCloseReqMsg>().await?;
+            assert_eq!(protocol::FdCloseReq::request(&request).fd(), 3);
             owner.send::<Notice>(&b"second".as_slice()).await?;
+            owner
+                .send::<protocol::FdCloseRetMsg>(&protocol::FdClosedRet(protocol::FdClosed::new(3)))
+                .await?;
             let closed = fs.fd_close(owner.recv::<protocol::FdCloseReqMsg>().await?);
             owner.send::<protocol::FdCloseRetMsg>(&closed).await?;
         };

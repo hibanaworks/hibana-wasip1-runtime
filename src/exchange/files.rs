@@ -352,15 +352,28 @@ impl<F: ChoreoFsBindings> HibanaWasiGuest<'_, F> {
     /// exact bindings; an interrupted import cannot be replayed or supplied with
     /// a different filesystem. Only a completed exit returns the owned bindings.
     pub async fn run(&mut self) -> Result<(Exit, F), ExchangeError> {
+        self.run_with_read_interrupt(core::future::pending).await
+    }
+
+    /// Run with a terminal interrupt source for blocking reads on files bound
+    /// with `read_as`. Start waiting for a signal only when the real receive is
+    /// pending. A ready receive wins. A signal returns WASI ECANCELED for this
+    /// read and leaves the message available to a later receive. Dropping the
+    /// signal future withdraws the wait when the read finishes normally.
+    pub async fn run_with_read_interrupt(
+        &mut self,
+        mut interrupted: impl AsyncFnMut(),
+    ) -> Result<(Exit, F), ExchangeError> {
         let files = self
             .files
             .as_mut()
             .ok_or(ExchangeError::GuestFilesConsumed)?;
         let mut fuel_id = 0u16;
         loop {
+            let interrupt = core::pin::pin!(async { interrupted().await });
             match self
                 .machine
-                .resume_wasi_boundary(protocol::BudgetRun::new(fuel_id, 0, 100_000))?
+                .resume_wasi_boundary(protocol::BudgetRun::new(fuel_id, 0, 100_000), interrupt)?
             {
                 WasiBoundaryStep::ImportPending(pending) => files.exchange(pending).await?,
                 WasiBoundaryStep::MemoryGrowPending(pending) => files.grow(pending).await?,
@@ -1063,7 +1076,7 @@ async fn forward<
     Read: ChoreoFsRead,
     Write: ChoreoFsWrite,
 >(
-    pending: WasiImportPending<'_, '_>,
+    mut pending: WasiImportPending<'_, '_>,
     endpoint: &mut EndpointBorrow<'borrow, 'run, ROLE>,
     file_fd: Option<u8>,
     reserved: impl Fn(u8) -> bool,
@@ -1103,7 +1116,25 @@ async fn forward<
         }
         WasiImportRequest::FdRead(request) => {
             let flags = pending.fd_flags(request.0.fd());
-            match Read::read(incoming, endpoint, (request.0, flags)).await {
+            let read = {
+                let mut read = core::pin::pin!(Read::read(incoming, endpoint, (request.0, flags)));
+                core::future::poll_fn(|cx| {
+                    use core::task::Poll;
+                    match read.as_mut().poll(cx) {
+                        Poll::Ready(result) => Poll::Ready(Some(result)),
+                        Poll::Pending => pending.read_interrupt.as_mut().poll(cx).map(|()| None),
+                    }
+                })
+                .await
+            };
+            let Some(read) = read else {
+                let cancelled = protocol::FdReadDone::new_with_errno(request.0.fd(), &[], 11)?;
+                pending.complete(WasiImportCompletion::FdRead(protocol::FdReadDoneRet(
+                    cancelled,
+                )))?;
+                return Ok(None);
+            };
+            match read {
                 Ok(Some(completion)) => {
                     pending.complete(WasiImportCompletion::FdRead(completion))?;
                     return Ok(None);
