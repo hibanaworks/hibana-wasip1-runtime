@@ -23,7 +23,7 @@ impl<M: sealed::Read> ChoreoFsRead for M {}
 /// Ordinary messages that can be sent from their file's actual Endpoint.
 /// The driver validates buffered wire bytes before admitting the send.
 pub trait ChoreoFsWrite: sealed::Write {}
-impl<M: sealed::Write> ChoreoFsWrite for M {}
+impl<M: sealed::SendBytes> ChoreoFsWrite for M {}
 
 impl<'path, 'run, const ROLE: u8> ChoreoFsFile<'run, ROLE, (sealed::Object<'path, 'run>, ())> {
     pub fn new(object: ChoreoFsObject<'path>, endpoint: Endpoint<'run, ROLE>) -> Self {
@@ -34,7 +34,7 @@ impl<'path, 'run, const ROLE: u8> ChoreoFsFile<'run, ROLE, (sealed::Object<'path
     }
 }
 
-impl<'path, 'run, const ROLE: u8, Read: ChoreoFsRead, Write: ChoreoFsWrite, More>
+impl<'path, 'run, const ROLE: u8, Read: ChoreoFsRead, Write: sealed::Write, More>
     ChoreoFsFile<'run, ROLE, (sealed::Object<'path, 'run, (), Read, Write>, More)>
 {
     /// Await the projected completion message after a successful close.
@@ -69,7 +69,7 @@ impl<'path, 'run, const ROLE: u8, Read: ChoreoFsRead, Write: ChoreoFsWrite, More
     }
 }
 
-impl<'path, 'run, const ROLE: u8, Close: ChoreoFsClose, Write: ChoreoFsWrite, More>
+impl<'path, 'run, const ROLE: u8, Close: ChoreoFsClose, Write: sealed::Write, More>
     ChoreoFsFile<'run, ROLE, (sealed::Object<'path, 'run, Close, (), Write>, More)>
 {
     /// Project one ordinary receive as this file's readable byte stream.
@@ -138,6 +138,17 @@ impl<'path, 'run, const ROLE: u8, Close: ChoreoFsClose, Read: ChoreoFsRead, More
     /// before any transport send. After preparation, close awaits that same
     /// send, including transport backpressure; it never retries accepted I/O.
     /// No object-close request/reply frames are added to this send's source.
+    /// A pair of contracts, such as `(Stage, Green)`, accepts bytes matching
+    /// exactly one payload codec. Pairs may nest. No match or an ambiguous
+    /// match returns EINVAL before contacting either peer.
+    ///
+    /// ```compile_fail,E0277
+    /// use hibana::Endpoint;
+    /// use hibana_wasip1_runtime::{ChoreoFsFile, choreofs::ChoreoFsObject};
+    /// fn empty<'run>(object: ChoreoFsObject<'static>, endpoint: Endpoint<'run, 0>, bytes: &mut [u8]) {
+    ///     ChoreoFsFile::new(object, endpoint).write_as::<()>(bytes);
+    /// }
+    /// ```
     ///
     /// ```compile_fail,E0277
     /// use hibana::{Endpoint, g};
@@ -157,7 +168,7 @@ impl<'path, 'run, const ROLE: u8, Close: ChoreoFsClose, Read: ChoreoFsRead, More
     ///     drop(file);
     /// }
     /// ```
-    pub fn write_as<'buffer, M: ChoreoFsWrite + hibana::g::Message>(
+    pub fn write_as<'buffer, M: ChoreoFsWrite>(
         self,
         bytes: &'buffer mut [u8],
     ) -> ChoreoFsFile<'run, ROLE, (sealed::Object<'buffer, 'run, Close, Read, M>, More)>
@@ -452,7 +463,7 @@ mod sealed {
         'run,
         C: ChoreoFsClose = (),
         R: ChoreoFsRead = (),
-        W: ChoreoFsWrite = (),
+        W: sealed::Write = (),
     > {
         pub(super) path: &'path [u8],
         pub(super) fd: u8,
@@ -644,7 +655,87 @@ mod sealed {
             Ok(None)
         }
     }
-    impl<const LABEL: u8, P: WirePayload + WireEncode> Write for hibana::g::Msg<LABEL, P> {
+    pub trait SendBytes {
+        type Selected;
+        fn select(bytes: &[u8]) -> Result<Option<Self::Selected>, CodecError>;
+        fn send<const ROLE: u8>(
+            selected: Self::Selected,
+            bytes: &[u8],
+            flags: u16,
+            endpoint: &mut EndpointBorrow<'_, '_, ROLE>,
+            fd: u8,
+        ) -> impl core::future::Future<Output = Result<Option<protocol::FdClosedRet>, ExchangeError>>;
+    }
+
+    impl<const LABEL: u8, P: WirePayload + WireEncode> SendBytes for hibana::g::Msg<LABEL, P> {
+        type Selected = ();
+
+        fn select(bytes: &[u8]) -> Result<Option<()>, CodecError> {
+            Ok(P::validate_payload(Payload::new(bytes)).ok())
+        }
+
+        async fn send<const ROLE: u8>(
+            (): (),
+            bytes: &[u8],
+            flags: u16,
+            endpoint: &mut EndpointBorrow<'_, '_, ROLE>,
+            fd: u8,
+        ) -> Result<Option<protocol::FdClosedRet>, ExchangeError> {
+            let payload = EncodedPayload::<P>(bytes, core::marker::PhantomData);
+            let mut sending = core::pin::pin!(
+                endpoint.send::<hibana::g::Msg<LABEL, EncodedPayload<P>>>(&payload)
+            );
+            if flags & 4 != 0 {
+                match core::future::poll_fn(|cx| {
+                    core::task::Poll::Ready(sending.as_mut().poll_admission(cx))
+                })
+                .await
+                {
+                    core::task::Poll::Pending => {
+                        return Ok(Some(protocol::FdClosedRet(
+                            protocol::FdClosed::new_with_errno(fd, 6),
+                        )));
+                    }
+                    core::task::Poll::Ready(result) => result?,
+                }
+            }
+            sending.await?;
+            Ok(Some(protocol::FdClosedRet(protocol::FdClosed::new(fd))))
+        }
+    }
+
+    pub enum Selected<L, R> {
+        Left(L),
+        Right(R),
+    }
+
+    impl<L: SendBytes, R: SendBytes> SendBytes for (L, R) {
+        type Selected = Selected<L::Selected, R::Selected>;
+
+        fn select(bytes: &[u8]) -> Result<Option<Self::Selected>, CodecError> {
+            match (L::select(bytes)?, R::select(bytes)?) {
+                (Some(left), None) => Ok(Some(Selected::Left(left))),
+                (None, Some(right)) => Ok(Some(Selected::Right(right))),
+                (None, None) => Ok(None),
+                (Some(_), Some(_)) => Err(CodecError::Malformed),
+            }
+        }
+
+        async fn send<const ROLE: u8>(
+            selected: Self::Selected,
+            bytes: &[u8],
+            flags: u16,
+            endpoint: &mut EndpointBorrow<'_, '_, ROLE>,
+            fd: u8,
+        ) -> Result<Option<protocol::FdClosedRet>, ExchangeError> {
+            match selected {
+                Selected::Left(left) => L::send(left, bytes, flags, endpoint, fd).await,
+                Selected::Right(right) => R::send(right, bytes, flags, endpoint, fd).await,
+            }
+        }
+    }
+
+    impl<M: SendBytes> Write for M {
         type Storage<'buffer> = Outgoing<'buffer>;
         fn storage(bytes: &mut [u8]) -> Outgoing<'_> {
             Outgoing {
@@ -712,31 +803,12 @@ mod sealed {
             fd: u8,
         ) -> Result<Option<protocol::FdClosedRet>, ExchangeError> {
             let bytes = &storage.bytes[..storage.length];
-            if P::validate_payload(Payload::new(bytes)).is_err() {
+            let Ok(Some(selected)) = M::select(bytes) else {
                 return Ok(Some(protocol::FdClosedRet(
                     protocol::FdClosed::new_with_errno(fd, 28),
                 )));
-            }
-            let payload = EncodedPayload::<P>(bytes, core::marker::PhantomData);
-            let mut sending = core::pin::pin!(
-                endpoint.send::<hibana::g::Msg<LABEL, EncodedPayload<P>>>(&payload)
-            );
-            if storage.flags & 4 != 0 {
-                match core::future::poll_fn(|cx| {
-                    core::task::Poll::Ready(sending.as_mut().poll_admission(cx))
-                })
-                .await
-                {
-                    core::task::Poll::Pending => {
-                        return Ok(Some(protocol::FdClosedRet(
-                            protocol::FdClosed::new_with_errno(fd, 6),
-                        )));
-                    }
-                    core::task::Poll::Ready(result) => result?,
-                }
-            }
-            sending.await?;
-            Ok(Some(protocol::FdClosedRet(protocol::FdClosed::new(fd))))
+            };
+            M::send(selected, bytes, storage.flags, endpoint, fd).await
         }
     }
 
@@ -908,7 +980,7 @@ mod sealed {
             unreachable!("selected file object must exist")
         }
     }
-    impl<'run, C: ChoreoFsClose, R: ChoreoFsRead, W: ChoreoFsWrite, Tail: Objects<'run>>
+    impl<'run, C: ChoreoFsClose, R: ChoreoFsRead, W: sealed::Write, Tail: Objects<'run>>
         Objects<'run> for (Object<'_, 'run, C, R, W>, Tail)
     {
         fn validate(&self, mounted: &impl Mounted) -> Result<(), ExchangeError> {
@@ -1046,7 +1118,7 @@ mod sealed {
             Ok(())
         }
     }
-    fn matches_file<C: ChoreoFsClose, Read: ChoreoFsRead, Write: ChoreoFsWrite>(
+    fn matches_file<C: ChoreoFsClose, Read: ChoreoFsRead, Write: sealed::Write>(
         file: &Object<'_, '_, C, Read, Write>,
         request: &WasiImportRequest<'_>,
     ) -> bool {
@@ -1074,7 +1146,7 @@ async fn forward<
     const ROLE: u8,
     Close: ChoreoFsClose,
     Read: ChoreoFsRead,
-    Write: ChoreoFsWrite,
+    Write: sealed::Write,
 >(
     mut pending: WasiImportPending<'_, '_>,
     endpoint: &mut EndpointBorrow<'borrow, 'run, ROLE>,

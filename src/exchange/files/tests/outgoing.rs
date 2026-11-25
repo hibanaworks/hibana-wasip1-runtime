@@ -551,9 +551,12 @@ async fn malformed_write_reply_cannot_mutate_outgoing_bytes_or_complete_the_orig
 #[test]
 async fn acknowledged_close_retries_malformed_bytes_and_waits_for_each_matching_reply()
 -> Result<(), ExchangeError> {
+    type Short = g::Msg<235, u16>;
+    type Byte = g::Msg<236, u8>;
+    type Signed = g::Msg<237, i8>;
     type Accepted = g::Msg<234, ()>;
     let mut body = vec![0];
-    for (length, errno) in [(7, 28), (4, 0), (4, 0)] {
+    for (length, errno) in [(7, 28), (1, 28), (2, 0), (4, 0), (4, 0)] {
         open(8, 0, &mut body);
         write(80, length, 0, length, &mut body);
         close(4, errno, &mut body);
@@ -574,7 +577,16 @@ async fn acknowledged_close_retries_malformed_bytes_and_waits_for_each_matching_
     let accepted = g::seq(g::send::<1, 2, Number>(), g::send::<2, 1, Accepted>());
     let source = g::seq(
         g::send::<2, 0, Loan>(),
-        g::seq(io, g::seq(io, g::seq(accepted, g::seq(io, accepted)))),
+        g::seq(
+            g::seq(io, io),
+            g::seq(
+                g::seq(
+                    io,
+                    g::seq(g::send::<1, 2, Short>(), g::send::<2, 1, Accepted>()),
+                ),
+                g::seq(g::seq(io, accepted), g::seq(io, accepted)),
+            ),
+        ),
     );
     let (p, f, o) = (
         project::<0>(&source),
@@ -595,7 +607,7 @@ async fn acknowledged_close_retries_malformed_bytes_and_waits_for_each_matching_
     let mut bytes = [0; 8];
     let files = ChoreoFsFiles::new(root).file(
         ChoreoFsFile::new(object(), file)
-            .write_as::<Number>(&mut bytes)
+            .write_as::<(Number, (Short, (Byte, Signed)))>(&mut bytes)
             .close_with::<Accepted>(),
     )?;
     let mut memory = vec![0; crate::GUEST_MEMORY_PAGE_SIZE];
@@ -607,7 +619,7 @@ async fn acknowledged_close_retries_malformed_bytes_and_waits_for_each_matching_
             assert_eq!(exit.status(), 0);
         };
         async {
-            for length in [7, 4, 4] {
+            for length in [7, 1, 2, 4, 4] {
                 let opened = fs
                     .path_open(owner.recv::<protocol::PathOpenReqMsg>().await?)
                     .opened_ret();
@@ -618,7 +630,10 @@ async fn acknowledged_close_retries_malformed_bytes_and_waits_for_each_matching_
                 owner
                     .send::<protocol::FdWriteObjectRetMsg>(&written)
                     .await?;
-                if length == 4 {
+                if length == 2 {
+                    assert_eq!(owner.recv::<Short>().await?, u16::from_be_bytes(*b"pa"));
+                    owner.send::<Accepted>(&()).await?;
+                } else if length == 4 {
                     assert_eq!(owner.recv::<Number>().await?, u32::from_be_bytes(*b"payl"));
                     owner.send::<Accepted>(&()).await?;
                 }

@@ -115,6 +115,12 @@ let file = ChoreoFsFile::new(operation_object, operation_endpoint)
     .read_as::<Reply>(&mut result);
 ```
 
+If one file accepts several request types, bind their wire contracts on the
+same Endpoint with `write_as::<(Stage, Green)>`. Each close validates the bytes
+against both codecs. Exactly one match sends that typed message. A malformed
+or ambiguous write returns EINVAL before an Endpoint operation, so the guest
+can correct its input on the same file. Pairs can nest for additional contracts.
+
 The driver retains only bytes actually accepted by `fd_write`, with ordinary
 truncate, overwrite and append semantics. An object-close validates their
 canonical encoding and sends the declared `Submit` from the bound Endpoint.
